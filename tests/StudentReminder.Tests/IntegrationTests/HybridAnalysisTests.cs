@@ -155,7 +155,7 @@ public sealed class HybridAnalysisTests : IAsyncLifetime
             return Reply(JointReply);
         }));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var runner = new AiAnalysisRunner(store, provider, localTriage: new SkipAll());
+        var runner = new AiAnalysisRunner(store, provider, localTriage: new StubTriage());
         var run = runner.RunAutomaticAsync(Profile, "synthetic-key", [scope.Id], since, Zone, null, timeout.Token, "synthetic");
         try
         {
@@ -188,7 +188,9 @@ public sealed class HybridAnalysisTests : IAsyncLifetime
             return Reply(NoticeReply);
         }));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var run = new AiAnalysisRunner(store, provider, localTriage: new SkipAll()).RunAutomaticAsync(Profile, "synthetic-key",
+        var screened = new List<string>();
+        var triage = new StubTriage(inspect: item => screened.Add(item.Message.Message.MessageId!));
+        var run = new AiAnalysisRunner(store, provider, localTriage: triage).RunAutomaticAsync(Profile, "synthetic-key",
             scopes, since, Zone, null, timeout.Token, "synthetic", new(2, 120));
         try
         {
@@ -218,6 +220,7 @@ public sealed class HybridAnalysisTests : IAsyncLifetime
             timeout.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
         }
+        Assert.Equal(["form"], screened);
         Assert.Equal(1, (await store.ReadAiStatisticsAsync(DateTimeOffset.UtcNow, Zone)).Requests);
     }
 
@@ -230,7 +233,7 @@ public sealed class HybridAnalysisTests : IAsyncLifetime
         CloudBatchSettings settings = new();
         Assert.Equal(15, settings.WaitSeconds);
         var since = now.AddMinutes(-6);
-        var scopes = await SeedAutomaticAsync(since, ("group", "notice", "合成公告：图书室调整开放安排"));
+        var scopes = await SeedAutomaticAsync(since, ("group", "notice", "合成消息：图书室将延长开放"));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var clock = new BatchClock(now);
         var calls = 0;
@@ -255,7 +258,7 @@ public sealed class HybridAnalysisTests : IAsyncLifetime
             calls++;
             return Task.FromResult(Reply("""{"jobs":[{"job_id":"J1","candidates":[]}]}"""));
         }));
-        var run = new AiAnalysisRunner(store, provider, clock, new SkipAll()).RunAutomaticAsync(Profile, "synthetic-key",
+        var run = new AiAnalysisRunner(store, provider, clock, new StubTriage(relevant: true)).RunAutomaticAsync(Profile, "synthetic-key",
             scopes, since, Zone, progress, timeout.Token, "synthetic", settings);
         if (!pause)
         {
@@ -299,7 +302,7 @@ public sealed class HybridAnalysisTests : IAsyncLifetime
             outbound.Add(await ReadOutboundAsync(request, ct));
             return Reply("""{"jobs":[{"job_id":"J1","candidates":[]}]}""");
         }));
-        var runner = new AiAnalysisRunner(store, provider, clock, new SkipAll());
+        var runner = new AiAnalysisRunner(store, provider, clock, new StubTriage());
         var run = runner.RunAutomaticAsync(Profile, "synthetic-key", scopes, since, Zone, progress, timeout.Token,
             "synthetic", new(4, 120));
         try { await completed.Task.WaitAsync(timeout.Token); }
@@ -445,10 +448,14 @@ public sealed class HybridAnalysisTests : IAsyncLifetime
             send(request, cancellationToken);
     }
 
-    private sealed class SkipAll : ILocalTriage
+    private sealed class StubTriage(bool relevant = false, Action<AiWorkItem>? inspect = null) : ILocalTriage
     {
         public Task<LocalTriageDecision> EvaluateAsync(string modelPath, AiWorkItem anchor, IReadOnlyList<AiWorkItem> nearby,
-            CancellationToken ct) => Task.FromResult(new LocalTriageDecision(false, []));
+            CancellationToken ct)
+        {
+            inspect?.Invoke(anchor);
+            return Task.FromResult(new LocalTriageDecision(relevant, []));
+        }
     }
 
     private sealed class BatchClock(DateTimeOffset now) : TimeProvider

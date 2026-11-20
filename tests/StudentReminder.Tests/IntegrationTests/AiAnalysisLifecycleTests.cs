@@ -20,6 +20,34 @@ public sealed class AiAnalysisLifecycleTests : IAsyncLifetime
         await store.InitializeAsync();
     }
 
+    [Fact]
+    public async Task CommittingLiveMessagesWakesAutomaticAnalysisBeforeItsNextPoll()
+    {
+        var source = await SetupWxLocalAsync();
+        var since = DateTimeOffset.UtcNow.AddMinutes(-1);
+        var scope = (await store.ReadAiScopesAsync()).Single(row => row.Name == FirstGroup);
+        var clock = new FrozenPollingClock();
+        var received = new TaskCompletionSource<AiInput>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runner = new AiAnalysisRunner(store, new StubProvider((input, _, _) =>
+        {
+            received.TrySetResult(input);
+            return Task.FromResult(new AiExtraction([], null));
+        }), clock);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var run = runner.RunAutomaticAsync(Profile, "synthetic-key", [scope.Id], since, TimeZoneInfo.Utc, null, timeout.Token);
+        try
+        {
+            await clock.Waiting.Task.WaitAsync(timeout.Token);
+            await CommitAsync(source, FirstGroup, "wake", "合成考试通知", since.AddSeconds(10));
+            Assert.Contains("合成考试通知", (await received.Task.WaitAsync(timeout.Token)).Text);
+        }
+        finally
+        {
+            timeout.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        }
+    }
+
     public Task DisposeAsync()
     {
         File.Delete(path);
@@ -366,6 +394,17 @@ public sealed class AiAnalysisLifecycleTests : IAsyncLifetime
         private DateTimeOffset current = now;
         public override DateTimeOffset GetUtcNow() => current;
         public void Advance(TimeSpan elapsed) => current += elapsed;
+    }
+
+    private sealed class FrozenPollingClock : TimeProvider
+    {
+        public TaskCompletionSource Waiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Waiting.TrySetResult();
+            return System.CreateTimer(callback, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
     }
 
     private sealed class InlineProgress(Action<AiAnalysisProgress> report) : IProgress<AiAnalysisProgress>

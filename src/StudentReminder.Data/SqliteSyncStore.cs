@@ -177,7 +177,8 @@ public sealed partial class SqliteMessageRepository
             if (await recalled.ExecuteScalarAsync(cancellationToken) is not null)
                 normalized[index] = normalized[index] with { IsRecalled = true, OriginEvent = "message.revoke" };
         }
-        var result = await SaveBatchCoreAsync(connection, transaction, normalized, cancellationToken, isLocalReaderSync: source.Adapter is "wxlocal" or "qqlocal");
+        var isLocalReader = source.Adapter is "wxlocal" or "qqlocal";
+        var result = await SaveBatchCoreAsync(connection, transaction, normalized, cancellationToken, isLocalReaderSync: isLocalReader);
         if (page.NextCursor is not null)
         {
             using var cursor = Command(connection, transaction, """
@@ -191,6 +192,7 @@ public sealed partial class SqliteMessageRepository
             ("$id", source.Id), ("$time", Format(DateTimeOffset.UtcNow)));
         await health.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        if (isLocalReader && result.Added != 0) AutomaticWorkAvailable?.Invoke();
         return result;
     }
 

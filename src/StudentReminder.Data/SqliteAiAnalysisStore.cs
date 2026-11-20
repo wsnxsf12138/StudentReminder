@@ -7,6 +7,8 @@ namespace StudentReminder.Data;
 
 public sealed partial class SqliteMessageRepository : IAiAnalysisStore
 {
+    public event Action? AutomaticWorkAvailable;
+
     private const string AnalysisRows = """
         SELECT v.id,s.type,$adapter,s.account_alias,v.name,v.type,m.id,m.payload_json,m.status,
                COALESCE(a.status,'pending'),a.retry_at,a.error_code

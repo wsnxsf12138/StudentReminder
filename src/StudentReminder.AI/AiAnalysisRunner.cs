@@ -1,3 +1,4 @@
+using System.Threading.Channels;
 using StudentReminder.Core;
 
 namespace StudentReminder.AI;
@@ -38,16 +39,27 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
     public Task RunAutomaticAsync(AiProfile profile, string key, IReadOnlyList<string> scopes, DateTimeOffset since,
         TimeZoneInfo zone, IProgress<AiAnalysisProgress>? progress, CancellationToken ct, string? localModelPath = null,
         CloudBatchSettings? batch = null) =>
-        RunExclusiveAsync(profile, key, async () =>
+        RunExclusiveAsync(profile, key, () =>
+            RunAutomaticCoreAsync(profile, key, scopes, since, zone, progress, ct, localModelPath, batch));
+
+    private async Task RunAutomaticCoreAsync(AiProfile profile, string key, IReadOnlyList<string> scopes,
+        DateTimeOffset since, TimeZoneInfo zone, IProgress<AiAnalysisProgress>? progress, CancellationToken ct,
+        string? localModelPath, CloudBatchSettings? batch)
+    {
+        if (scopes.Count == 0) throw new ArgumentException("请至少选择一个要分析的本地直读会话。");
+        var scopeIds = scopes.Distinct(StringComparer.Ordinal).ToArray();
+        var arrivals = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
+        void Wake() => arrivals.Writer.TryWrite(true);
+        store.AutomaticWorkAvailable += Wake;
+        try
         {
-            if (scopes.Count == 0) throw new ArgumentException("请至少选择一个要分析的本地直读会话。");
-            var scopeIds = scopes.Distinct(StringComparer.Ordinal).ToArray();
             if (batch is not null)
             {
                 batch.Validate();
                 if (localModelPath is null || provider is not IAiBatchProvider batchProvider)
                     throw new ArgumentException("分批提交需要启用本地初筛并配置兼容的云服务。");
-                await RunBatchedAsync(batchProvider, profile, key, scopeIds, since, zone, localModelPath, batch, progress, ct)
+                await RunBatchedAsync(batchProvider, profile, key, scopeIds, since, zone, localModelPath, batch,
+                    arrivals.Reader, progress, ct)
                     .ConfigureAwait(false);
                 return;
             }
@@ -68,13 +80,18 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
                     }
                 }
                 var poll = time.GetUtcNow().AddSeconds(next is null ? 3 : 60);
-                await WaitUntilAsync(next is { } wake && wake < poll ? wake : poll, ct).ConfigureAwait(false);
+                if (next is { } wake)
+                    await WaitUntilAsync(wake < poll ? wake : poll, ct).ConfigureAwait(false);
+                else
+                    await WaitForWorkAsync(arrivals.Reader, poll, ct).ConfigureAwait(false);
             }
-        });
+        }
+        finally { store.AutomaticWorkAvailable -= Wake; }
+    }
 
     private async Task RunBatchedAsync(IAiBatchProvider batchProvider, AiProfile profile, string key,
         IReadOnlyList<string> scopeIds, DateTimeOffset since, TimeZoneInfo zone, string modelPath, CloudBatchSettings settings,
-        IProgress<AiAnalysisProgress>? progress, CancellationToken ct)
+        ChannelReader<bool> arrivals, IProgress<AiAnalysisProgress>? progress, CancellationToken ct)
     {
         var queued = new List<QueuedJob>();
         (DateTimeOffset At, bool DailyLimit)? serviceWait = null;
@@ -130,7 +147,7 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
                             ? $"本地排队 {queued.Count} 条，已达到今天的 {AiLimits.DailyRequests} 次提取上限。"
                             : $"本地排队 {queued.Count} 条，等待请求间隔或服务恢复。", AiAnalysisStage.Waiting, wake));
             }
-            await WaitUntilAsync(poll, ct).ConfigureAwait(false);
+            await WaitForWorkAsync(arrivals, poll, ct).ConfigureAwait(false);
         }
     }
 
@@ -314,8 +331,13 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
         TimeZoneInfo zone, string modelPath, IProgress<AiAnalysisProgress>? progress, CancellationToken ct)
     {
         var nearby = await store.ReadNearbyAsync(item, since, ct).ConfigureAwait(false);
+        var protectedSignal = AnalysisText.HasProtectedSignal(prepared);
+        // The rule already keeps this message and there is no context for the model to select.
+        if (protectedSignal && nearby.Count == 0)
+            return new(item, AnalysisContext.Create(item, [], zone), []);
+
         var decision = await ReadLocalDecisionAsync(modelPath, item, nearby, progress, ct).ConfigureAwait(false);
-        if (!decision.Relevant && !AnalysisText.HasProtectedSignal(prepared))
+        if (!decision.Relevant && !protectedSignal)
         {
             await store.MarkFilteredAsync(item.Message.Id, ct, "local_filtered").ConfigureAwait(false);
             progress?.Report(new("本地初筛已跳过一条消息，可在历史消息中查看或手动分析。"));
@@ -357,6 +379,16 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
         // Wait in bounded increments so long Retry-After values stay cancellable.
         while (next - time.GetUtcNow() is var wait && wait > TimeSpan.Zero)
             await Task.Delay(wait < TimeSpan.FromMinutes(1) ? wait : TimeSpan.FromMinutes(1), time, ct).ConfigureAwait(false);
+    }
+
+    private async Task WaitForWorkAsync(ChannelReader<bool> arrivals, DateTimeOffset next, CancellationToken ct)
+    {
+        var wait = next - time.GetUtcNow();
+        if (wait <= TimeSpan.Zero || arrivals.TryRead(out _)) return;
+        using var timeout = new CancellationTokenSource(wait, time);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
+        try { await arrivals.ReadAsync(linked.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested) { }
     }
 
     private readonly record struct ProcessOutcome(DateTimeOffset? AvailableAt, bool DailyLimit, bool Throttled);

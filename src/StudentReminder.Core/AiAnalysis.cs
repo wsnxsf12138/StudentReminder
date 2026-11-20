@@ -85,6 +85,7 @@ public sealed record AiHistoryPage(IReadOnlyList<AiWorkItem> Items, AiHistoryCur
 
 public interface IAiAnalysisStore
 {
+    event Action? AutomaticWorkAvailable;
     Task<IReadOnlyList<AiWorkItem>> ReadAutomaticAsync(IReadOnlyList<string> scopeIds, DateTimeOffset since,
         DateTimeOffset now, CancellationToken ct, IReadOnlyList<string>? queued = null);
     Task<AiWorkItem?> ReadAuthorizedAsync(AiScope scope, string messageId, DateTimeOffset? since, CancellationToken ct);
