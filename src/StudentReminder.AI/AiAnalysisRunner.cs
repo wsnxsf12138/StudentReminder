@@ -190,7 +190,7 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
             await store.RecordBatchFailureAsync(requestId, failures, error, cooldown, ct).ConfigureAwait(false);
             if (!error.Retryable) throw;
             var firstRetry = failures.Min(row => row.RetryAt);
-            var status = AiFailureException.Describe(error.Code);
+            var status = error.DescribeForDisplay();
             progress?.Report(firstRetry is null
                 ? new(status + " 本批已用完重试次数。")
                 : new(status + " 等待重试，可重试的消息会重新排队。", AiAnalysisStage.Waiting, firstRetry));
@@ -315,7 +315,7 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
             DateTimeOffset? providerAvailableAt = error.Code == "rate" || error.RetryAfter.HasValue ? nextAttempt : null;
             await store.RecordFailureAsync(item.Message.Id, requestId, error, retryAt, providerAvailableAt, ct).ConfigureAwait(false);
             if (!error.Retryable) throw;
-            var failure = AiFailureException.Describe(error.Code);
+            var failure = error.DescribeForDisplay();
             if (retryAt is { } retry)
                 Report(failure + " 等待重试。", AiAnalysisStage.Waiting, retry);
             else

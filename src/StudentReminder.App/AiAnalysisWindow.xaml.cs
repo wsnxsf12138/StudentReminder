@@ -14,7 +14,7 @@ namespace StudentReminder.App;
 public partial class AiAnalysisWindow : Window
 {
     private readonly SqliteMessageRepository repository;
-    private readonly ISourceTokenStore tokens;
+    private readonly AiCredentialVault credentials;
     private readonly ChatCompletionAiProvider provider = new();
     private readonly BundledLocalTriage localTriage = new();
     private readonly AiAnalysisRunner runner;
@@ -34,11 +34,12 @@ public partial class AiAnalysisWindow : Window
     private readonly Stack<AiHistoryCursor?> earlierPages = new();
     private AiHistoryCursor? pageStart;
     private AiHistoryCursor? nextPage;
+    private static readonly AiCredentialChoice NewCredential = new(null, "添加新密钥…", IsNew: true);
 
     public AiAnalysisWindow(SqliteMessageRepository repository, ISourceTokenStore tokens)
     {
         this.repository = repository;
-        this.tokens = tokens;
+        credentials = new(tokens);
         runner = new(repository, provider, localTriage: localTriage);
         InitializeComponent();
         countdownTimer.Tick += (_, _) => UpdateAnalysisStatus();
@@ -47,6 +48,7 @@ public partial class AiAnalysisWindow : Window
     public bool IsBusy => operation is { IsCompleted: false };
     private string ProviderId => (string)((ComboBoxItem)ProviderBox.SelectedItem).Tag;
     private string ProviderName => (string)((ComboBoxItem)ProviderBox.SelectedItem).Content;
+    private AiCredentialChoice SelectedCredential => KeyPicker.SelectedItem as AiCredentialChoice ?? NewCredential;
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
@@ -59,6 +61,11 @@ public partial class AiAnalysisWindow : Window
         ready = true;
         await RunAsync(async ct =>
         {
+            var activeProvider = await Task.Run(() => repository.ReadActiveAiProviderAsync(ct), ct);
+            ct.ThrowIfCancellationRequested();
+            updatingControls = true;
+            ProviderBox.SelectedIndex = activeProvider == "doubao" ? 1 : 0;
+            updatingControls = false;
             await LoadProviderAsync(ct);
             var settings = await Task.Run(() => repository.ReadHybridSettingsAsync(ct), ct);
             HybridEnabled.IsChecked = settings.Enabled;
@@ -96,9 +103,23 @@ public partial class AiAnalysisWindow : Window
             if (previous.Provider == providerId) saved = new(providerId, previous.Model);
         }
         ct.ThrowIfCancellationRequested();
+        await LoadCredentialsAsync(providerId, saved?.CredentialId, ct);
         string[] presets = providerId == "deepseek" ? ["deepseek-flash", "deepseek-v4-pro"] : ["doubao-seed-2-1-pro-260915"];
         SetModelChoices(presets, saved?.Model ?? "", fromApi: false);
         ProviderHint.Text = providerId == "doubao" ? "可选模型，也可手填接入点 ID（ep-…）。" : "可从列表选择，也可手填。";
+    }
+
+    private void KeyPicker_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (KeyEntry is not null) KeyEntry.Visibility = SelectedCredential.IsNew ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async Task LoadCredentialsAsync(string providerId, Guid? selected, CancellationToken ct)
+    {
+        var saved = await credentials.ListAsync(providerId, ct);
+        ct.ThrowIfCancellationRequested();
+        KeyPicker.ItemsSource = saved.Append(NewCredential).ToArray();
+        KeyPicker.SelectedItem = saved.FirstOrDefault(choice => choice.Id == selected) ?? NewCredential;
     }
 
     private void SetModelChoices(IReadOnlyList<string> models, string current, bool fromApi)
@@ -140,14 +161,14 @@ public partial class AiAnalysisWindow : Window
     {
         var providerId = ProviderId;
         var current = ModelBox.Text;
-        var key = await ReadApiKeyAsync(providerId, KeyBox.Password.Trim(), ct);
+        var key = await ReadApiKeyAsync(providerId, SelectedCredential, ct);
         RunStatus.Text = $"正在向 {ProviderName} 查询模型列表…";
         IReadOnlyList<string> models;
         try { models = await provider.ListModelsAsync(providerId, key, ct); }
         catch (AiFailureException error)
         {
-            RunStatus.Text = error.Code is "format" or "model" ? "服务商暂未返回可读取的模型列表。可以选择预设或手填。"
-                : AiFailureException.Describe(error.Code) + " 可以选择预设或手填。";
+            RunStatus.Text = error.Code == "format" ? "服务商暂未返回可读取的模型列表。可以选择预设或手填。"
+                : error.DescribeForDisplay() + " 可以选择预设或手填。";
             return;
         }
         ct.ThrowIfCancellationRequested();
@@ -177,20 +198,25 @@ public partial class AiAnalysisWindow : Window
 
     private async Task<(AiProfile Profile, string Key)> ReadAndSaveProfileAsync(CancellationToken ct)
     {
-        var profile = new AiProfile(ProviderId, ModelBox.Text.Trim());
-        var typedKey = KeyBox.Password.Trim();
-        var keyId = SourceKeys.Hash("moect-ai", profile.Provider);
-        var key = await ReadApiKeyAsync(profile.Provider, typedKey, ct);
+        var choice = SelectedCredential;
+        var profile = new AiProfile(ProviderId, ModelBox.Text.Trim()) { CredentialId = choice.Id };
+        var key = await ReadApiKeyAsync(profile.Provider, choice, ct);
         provider.ValidateConfig(profile, key);
-        if (typedKey.Length != 0) await tokens.WriteAsync(keyId, key, ct);
-        KeyBox.Clear();
+        if (choice.IsNew)
+            profile = profile with { CredentialId = await credentials.AddAsync(profile.Provider, key, ct) };
         await Task.Run(() => repository.SaveAiProfileAsync(profile, ct), ct);
         ct.ThrowIfCancellationRequested();
+        if (choice.IsNew)
+        {
+            await LoadCredentialsAsync(profile.Provider, profile.CredentialId, ct);
+            KeyBox.Clear();
+        }
         return (profile, key);
     }
 
-    private async Task<string> ReadApiKeyAsync(string providerId, string typedKey, CancellationToken ct) =>
-        typedKey.Length == 0 ? await tokens.ReadAsync(SourceKeys.Hash("moect-ai", providerId), ct) ?? "" : typedKey;
+    private async Task<string> ReadApiKeyAsync(string providerId, AiCredentialChoice choice, CancellationToken ct) =>
+        choice.IsNew ? KeyBox.Password.Trim() : await credentials.ReadAsync(providerId, choice.Id, ct)
+            ?? throw new ArgumentException("找不到所选密钥，请重新选择或添加。");
 
     private static string FindBundledModel()
     {
@@ -490,7 +516,7 @@ public partial class AiAnalysisWindow : Window
         {
             ResetAnalysisProgress();
             RunStatusIcon.Tag = StatusGlyph.Failure;
-            RunStatus.Text = AiFailureException.Describe(error.Code) + " 分析已暂停。";
+            RunStatus.Text = error.DescribeForDisplay() + " 分析已暂停。";
         }
         catch (ArgumentException error)
         {

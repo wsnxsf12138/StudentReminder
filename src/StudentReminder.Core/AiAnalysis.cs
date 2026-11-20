@@ -2,6 +2,8 @@ namespace StudentReminder.Core;
 
 public sealed record AiProfile(string Provider, string Model)
 {
+    public Guid? CredentialId { get; init; }
+
     public void Validate()
     {
         if (Provider is not ("deepseek" or "doubao") || string.IsNullOrWhiteSpace(Model) ||
@@ -104,18 +106,29 @@ public interface IAiAnalysisStore
         DateTimeOffset? providerAvailableAt, CancellationToken ct);
 }
 
-public sealed class AiFailureException(string code, bool retryable, TimeSpan? retryAfter = null, AiUsage? usage = null)
+public sealed class AiFailureException(string code, bool retryable, TimeSpan? retryAfter = null, AiUsage? usage = null,
+    int? httpStatus = null)
     : Exception(code)
 {
     public string Code { get; } = code;
     public bool Retryable { get; } = retryable;
     public TimeSpan? RetryAfter { get; } = retryAfter;
     public AiUsage? Usage { get; } = usage;
+    public int? HttpStatus { get; } = httpStatus;
+
+    public string DescribeForDisplay() => HttpStatus is { } status
+        ? $"HTTP {status} · {Describe(Code)}"
+        : Describe(Code);
 
     public static string Describe(string code) => code switch
     {
-        "auth" => "API Key 无效或无权调用。",
-        "model" => "服务拒绝该模型或请求配置，请检查模型 ID。",
+        "auth" => "API Key 无效或已失效，请检查当前选择的密钥。",
+        "permission" => "当前密钥或账号的调用权限不足，请检查服务商控制台。",
+        "balance" => "服务商账户余额不足，请检查当前密钥对应的账户。",
+        "model" => "模型或接入点不可用，请核对 ID 和开通状态。",
+        "request" => "服务商拒绝了请求格式或参数，请确认模型支持聊天补全和 JSON 输出。",
+        "request_size" => "提交内容超出服务商大小限制。",
+        "rejected" => "服务商拒绝了本次请求。",
         "rate" => "服务限流。",
         "network" => "服务暂时无法连接。",
         "timeout" => "请求超时。",

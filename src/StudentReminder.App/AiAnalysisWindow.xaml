@@ -29,7 +29,9 @@
               </DockPanel>
               <Grid>
                 <Grid.ColumnDefinitions><ColumnDefinition Width="84"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
                 <TextBlock Text="服务商" VerticalAlignment="Center"/>
                 <ComboBox Grid.Column="1" x:Name="ProviderBox" Width="148" HorizontalAlignment="Left" Padding="8,4"
                           SelectionChanged="Provider_Changed" AutomationProperties.Name="分析服务">
@@ -37,10 +39,14 @@
                 </ComboBox>
                 <TextBlock Grid.Row="1" Text="API 地址" VerticalAlignment="Center" Margin="0,8,0,0"/>
                 <TextBlock Grid.Row="1" Grid.Column="1" x:Name="ApiAddress" Margin="0,8,0,0" Foreground="#475569"/>
-                <TextBlock Grid.Row="2" Text="API Key" VerticalAlignment="Center" Margin="0,8,0,0"/>
-                <DockPanel Grid.Row="2" Grid.Column="1" Margin="0,8,0,0" LastChildFill="False">
-                  <PasswordBox x:Name="KeyBox" Width="240" MaxLength="2048" Padding="8,4" AutomationProperties.Name="API Key"/>
-                  <TextBlock Text="留空沿用已保存密钥" Margin="10,0,0,0" Foreground="#475569" FontSize="12" VerticalAlignment="Center"/>
+                <Label Grid.Row="2" Content="API Key" Target="{Binding ElementName=KeyPicker}"
+                       Padding="0" VerticalAlignment="Center" Margin="0,8,0,0"/>
+                <ComboBox Grid.Row="2" Grid.Column="1" x:Name="KeyPicker" Width="240" HorizontalAlignment="Left"
+                          Margin="0,8,0,0" Padding="8,4" DisplayMemberPath="Label" MaxDropDownHeight="220"
+                          SelectionChanged="KeyPicker_Changed" AutomationProperties.AutomationId="AiKeyPicker"/>
+                <DockPanel Grid.Row="3" Grid.Column="1" x:Name="KeyEntry" Margin="0,8,0,0" Visibility="Collapsed" LastChildFill="False">
+                  <PasswordBox x:Name="KeyBox" Width="240" MaxLength="2048" Padding="8,4" AutomationProperties.Name="新 API Key"/>
+                  <TextBlock Text="保存配置后加入列表" Margin="10,0,0,0" Foreground="#475569" FontSize="12" VerticalAlignment="Center"/>
                 </DockPanel>
               </Grid>
               <TextBlock Text="连接测试只发送合成文本。分析时会向所选服务商发送脱敏正文、发送时间和时区。"

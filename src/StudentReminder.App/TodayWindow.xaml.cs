@@ -10,7 +10,7 @@ namespace StudentReminder.App;
 public partial class TodayWindow : Window
 {
     private readonly SqliteMessageRepository store;
-    private readonly ISourceTokenStore tokens;
+    private readonly AiCredentialVault credentials;
     private readonly Action<string, bool> openReview;
     private readonly Func<long> reminderVersion;
     private readonly Action<long> viewReminders;
@@ -28,7 +28,7 @@ public partial class TodayWindow : Window
         Func<long> reminderVersion, Action<long> viewReminders)
     {
         this.store = store;
-        this.tokens = tokens;
+        credentials = new(tokens);
         this.openReview = openReview;
         this.reminderVersion = reminderVersion;
         this.viewReminders = viewReminders;
@@ -145,7 +145,7 @@ public partial class TodayWindow : Window
             var selected = (ComboBoxItem)ProviderBox.SelectedItem;
             var providerId = (string)selected.Tag;
             var profile = await Task.Run(() => store.ReadAiProfileAsync(providerId, ct), ct);
-            var key = await tokens.ReadAsync(SourceKeys.Hash("moect-ai", providerId), ct);
+            var key = profile is null ? null : await credentials.ReadAsync(providerId, profile.CredentialId, ct);
             if (profile is null || string.IsNullOrEmpty(key))
             {
                 StatusLabel.Text = "请先在「AI 分析」中保存所选服务商的配置。";
@@ -185,7 +185,7 @@ public partial class TodayWindow : Window
             {
                 var cooldown = error.RetryAfter is { } retry ? DateTimeOffset.UtcNow + retry : (DateTimeOffset?)null;
                 await Task.Run(() => store.FinishDigestRequestAsync(requestId, error.Usage, cooldown));
-                StatusLabel.Text = "AI 润色暂未完成，本地摘要仍可查看。";
+                StatusLabel.Text = error.DescribeForDisplay() + " 本地摘要仍可查看。";
                 return;
             }
             await Task.Run(() => store.FinishDigestRequestAsync(requestId, result.Usage, null));

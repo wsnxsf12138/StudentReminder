@@ -171,7 +171,12 @@ public sealed class AiProviderTests
 
     [Theory]
     [InlineData(HttpStatusCode.Unauthorized, "auth", false)]
-    [InlineData(HttpStatusCode.BadRequest, "model", false)]
+    [InlineData(HttpStatusCode.PaymentRequired, "balance", false)]
+    [InlineData(HttpStatusCode.Forbidden, "permission", false)]
+    [InlineData(HttpStatusCode.BadRequest, "request", false)]
+    [InlineData(HttpStatusCode.UnprocessableEntity, "request", false)]
+    [InlineData(HttpStatusCode.NotFound, "model", false)]
+    [InlineData(HttpStatusCode.RequestEntityTooLarge, "request_size", false)]
     [InlineData(HttpStatusCode.TooManyRequests, "rate", true)]
     [InlineData(HttpStatusCode.ServiceUnavailable, "server", true)]
     public async Task ClassifiesHttpErrorsWithoutReadingUntrustedBodies(HttpStatusCode status, string code, bool retryable)
@@ -185,6 +190,8 @@ public sealed class AiProviderTests
         var error = await Assert.ThrowsAsync<AiFailureException>(() => client.TestConnectionAsync(new("doubao", "test"), "synthetic-key"));
         Assert.Equal(code, error.Code);
         Assert.Equal(retryable, error.Retryable);
+        Assert.Contains($"HTTP {(int)status}", error.DescribeForDisplay());
+        Assert.DoesNotContain("synthetic-server", error.DescribeForDisplay());
         Assert.DoesNotContain("synthetic-server", error.Message);
         if (retryable) Assert.Equal(TimeSpan.FromMinutes(8), error.RetryAfter);
     }

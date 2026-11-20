@@ -289,14 +289,20 @@ public sealed class ChatCompletionAiProvider : IAiProvider, IAiBatchProvider, ID
     {
         var retry = response.Headers.RetryAfter;
         var retryAfter = retry?.Delta ?? (retry?.Date - DateTimeOffset.UtcNow);
-        return response.StatusCode switch
+        var (code, retryable) = response.StatusCode switch
         {
-            HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => new("auth", false),
-            HttpStatusCode.TooManyRequests => new("rate", true, retryAfter),
-            HttpStatusCode.RequestTimeout => new("timeout", true, retryAfter),
-            _ when (int)response.StatusCode >= 500 => new("server", true, retryAfter),
-            _ => new("model", false)
+            HttpStatusCode.Unauthorized => ("auth", false),
+            HttpStatusCode.PaymentRequired => ("balance", false),
+            HttpStatusCode.Forbidden => ("permission", false),
+            HttpStatusCode.NotFound => ("model", false),
+            HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity => ("request", false),
+            HttpStatusCode.RequestEntityTooLarge => ("request_size", false),
+            HttpStatusCode.TooManyRequests => ("rate", true),
+            HttpStatusCode.RequestTimeout => ("timeout", true),
+            _ when (int)response.StatusCode >= 500 => ("server", true),
+            _ => ("rejected", false)
         };
+        return new(code, retryable, retryable ? retryAfter : null, httpStatus: (int)response.StatusCode);
     }
 
     private static AiUsage? ReadUsage(JsonElement root)

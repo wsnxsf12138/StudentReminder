@@ -57,14 +57,22 @@ public sealed partial class SqliteMessageRepository : IAiAnalysisStore
         return await command.ExecuteScalarAsync(ct) is string value ? JsonSerializer.Deserialize<AiProfile>(value) : null;
     }
 
+    public async Task<string?> ReadActiveAiProviderAsync(CancellationToken ct = default)
+    {
+        using var connection = await OpenAsync(ct);
+        using var command = Command(connection, null, "SELECT value_json FROM app_settings WHERE key='ai-active-provider';");
+        return await command.ExecuteScalarAsync(ct) is string value ? JsonSerializer.Deserialize<string>(value) : null;
+    }
+
     public async Task SaveAiProfileAsync(AiProfile profile, CancellationToken ct = default)
     {
         profile.Validate();
         using var connection = await OpenAsync(ct);
         using var command = Command(connection, null, """
-            INSERT INTO app_settings(key,value_json) VALUES($key,$json)
+            INSERT INTO app_settings(key,value_json) VALUES($key,$json),('ai-active-provider',$provider)
             ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json;
-            """, ("$key", "ai-" + profile.Provider), ("$json", JsonSerializer.Serialize(profile)));
+            """, ("$key", "ai-" + profile.Provider), ("$json", JsonSerializer.Serialize(profile)),
+            ("$provider", JsonSerializer.Serialize(profile.Provider)));
         await command.ExecuteNonQueryAsync(ct);
     }
 
