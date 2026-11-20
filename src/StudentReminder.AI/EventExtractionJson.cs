@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using StudentReminder.Core;
 
@@ -101,9 +102,11 @@ internal static class EventExtractionJson
     private static DateOnly? DayOfInstant(DateTimeOffset? instant, TimeZoneInfo zone) => instant is { } time
         ? DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(time, zone).DateTime) : null;
 
-    private static string? VerifiedExcerpt(string? excerpt, string text)
+    private static bool VerifiedExcerpt(string excerpt, string text)
     {
-        if (string.IsNullOrWhiteSpace(excerpt)) return null;
+        if (string.IsNullOrWhiteSpace(excerpt)) return false;
+        excerpt = excerpt.Normalize(NormalizationForm.FormKC);
+        text = text.Normalize(NormalizationForm.FormKC);
         var position = 0;
         while (position < text.Length)
         {
@@ -111,10 +114,10 @@ internal static class EventExtractionJson
             if (index < 0) break;
             var prefix = text.AsSpan(0, index).TrimEnd();
             var suffix = text.AsSpan(index + excerpt.Length).TrimStart();
-            if (!IsCutoffPrefix(prefix, excerpt) && !IsCutoffSuffix(suffix)) return excerpt;
+            if (!IsCutoffPrefix(prefix, excerpt) && !IsCutoffSuffix(suffix)) return true;
             position = index + 1;
         }
-        return null;
+        return false;
     }
 
     private static bool IsCutoffPrefix(ReadOnlySpan<char> prefix, string excerpt)
@@ -124,7 +127,17 @@ internal static class EventExtractionJson
         if (excerpt.StartsWith("周", StringComparison.Ordinal) || excerpt.StartsWith("星期", StringComparison.Ordinal))
             return "下本这上每".Contains(prefix[^1]);
         if (excerpt.StartsWith("后天", StringComparison.Ordinal) && prefix[^1] == '大') return true;
-        return char.IsDigit(excerpt[0]) && (char.IsDigit(prefix[^1]) || prefix[^1] is '年' or '月' or '-' or '.' or '/');
+        if (!char.IsDigit(excerpt[0])) return false;
+        if (char.IsDigit(prefix[^1]) || prefix[^1] is '年' or '月' or '-' or '.' or '/') return true;
+        if (prefix[^1] == ':')
+        {
+            var beforeColon = prefix[..^1].TrimEnd();
+            return !beforeColon.IsEmpty && char.IsDigit(beforeColon[^1]);
+        }
+        return prefix.EndsWith("凌晨", StringComparison.Ordinal) || prefix.EndsWith("早上", StringComparison.Ordinal) ||
+            prefix.EndsWith("上午", StringComparison.Ordinal) || prefix.EndsWith("中午", StringComparison.Ordinal) ||
+            prefix.EndsWith("下午", StringComparison.Ordinal) || prefix.EndsWith("傍晚", StringComparison.Ordinal) ||
+            prefix.EndsWith("晚上", StringComparison.Ordinal);
     }
 
     private static bool IsCutoffSuffix(ReadOnlySpan<char> suffix) =>
@@ -138,8 +151,9 @@ internal static class EventExtractionJson
         List<string> ambiguities, string label)
     {
         if (excerpt is null) return default;
-        if (VerifiedExcerpt(excerpt, text) is null)
+        if (!VerifiedExcerpt(excerpt, text))
         {
+            if (TryResolveSeparated(excerpt, text, sentAt, zone) is { } separated) return separated;
             ambiguities.Add($"{label}时间与证据原文不一致。");
             return default;
         }
@@ -148,6 +162,17 @@ internal static class EventExtractionJson
         var date = EventTimeParser.ParseDate(excerpt, sentAt, zone);
         ambiguities.Add(date.HasValue ? $"{label}时刻待补录（原文：{excerpt}）" : $"{label}时间待补录（原文：{excerpt}）");
         return new(null, date, excerpt);
+    }
+
+    private static ResolvedTime? TryResolveSeparated(string excerpt, string text, DateTimeOffset sentAt, TimeZoneInfo zone)
+    {
+        var combined = string.Concat(excerpt.Split(" / ", 2, StringSplitOptions.TrimEntries));
+        var instant = EventTimeParser.Parse(combined, sentAt, zone);
+        if (instant is null) return null;
+        foreach (var (date, clock) in EventTimeParser.SplitDateAndClock(combined))
+            if (VerifiedExcerpt(date, text) && VerifiedExcerpt(clock, text))
+                return new(instant, null, $"{date} / {clock}");
+        return null;
     }
 
     private static ResolvedTime ResolveContext(JsonElement raw, IReadOnlyDictionary<string, AiEvidenceText> evidence,
@@ -164,19 +189,21 @@ internal static class EventExtractionJson
         var first = references[0];
         if (references.Length == 1) return Resolve(first.Quote, first.Message.Text, first.Message.SentAt, zone, ambiguities, label);
         var second = references[1];
-        if (VerifiedExcerpt(first.Quote, first.Message.Text) is null)
+        var combined = first.Quote.Trim() + second.Quote.Trim();
+        var verifiedTogether = first.Message.Id == second.Message.Id && VerifiedExcerpt(combined, first.Message.Text);
+        if (!verifiedTogether && !VerifiedExcerpt(first.Quote, first.Message.Text))
         {
             ambiguities.Add($"{label}时间与证据原文不一致。");
             return default;
         }
         var date = EventTimeParser.ParseDate(first.Quote, first.Message.SentAt, zone);
-        if (first.Message.Id == second.Message.Id || VerifiedExcerpt(second.Quote, second.Message.Text) is null)
+        if (!verifiedTogether && !VerifiedExcerpt(second.Quote, second.Message.Text))
         {
             ambiguities.Add($"{label}时间与证据原文不一致。");
             return new(null, date, first.Quote);
         }
         var instant = date.HasValue
-            ? EventTimeParser.Parse(first.Quote.Trim() + second.Quote.Trim(), first.Message.SentAt, zone) : null;
+            ? EventTimeParser.Parse(combined, first.Message.SentAt, zone) : null;
         var excerpt = first.Quote + " / " + second.Quote;
         if (instant is not null && DateOnly.FromDateTime(instant.Value.DateTime) == date) return new(instant, null, excerpt);
         ambiguities.Add($"{label}时间无法从所引消息确定。");

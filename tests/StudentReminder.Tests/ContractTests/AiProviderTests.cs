@@ -155,6 +155,82 @@ public sealed class AiProviderTests
     }
 
     [Theory]
+    [InlineData("今天晚上请提前到场，18:50在教室就座。", "今天晚上18:50", "今天晚上 / 18:50", "2026-11-11T10:50:00Z")]
+    [InlineData("18：50在教室就座，活动安排在今天晚上。", "今天晚上 / 18:50", "今天晚上 / 18:50", "2026-11-11T10:50:00Z")]
+    [InlineData("明天请提前到场，下午6点到教室集合。", "明天下午6点", "明天 / 下午6点", "2026-11-12T10:00:00Z")]
+    public async Task SingleMessageCanCombineSeparatedDateAndClock(string original, string excerpt, string evidenceText, string expected)
+    {
+        var json = WithStartTime(excerpt);
+        using var client = new ChatCompletionAiProvider(new Handler((_, _) => Task.FromResult(Reply(json))));
+        var response = await client.ExtractCandidatesAsync(new("deepseek", "test"), "synthetic-key",
+            new(original, Wednesday, China), Evidence);
+        var draft = Assert.Single(response.Events).Candidate;
+        Assert.Equal(DateTimeOffset.Parse(expected), draft.StartsAt);
+        Assert.Equal(evidenceText, draft.StartText);
+        Assert.Empty(draft.Ambiguities);
+    }
+
+    [Theory]
+    [InlineData("今天晚上请提前到场，18:50在教室就座。", "今天晚上 / 18:30")]
+    [InlineData("今天晚上请提前到场，18:50在教室就座。", "明天18:50")]
+    [InlineData("明天请提前到场，下午6点到教室集合。", "明天6点")]
+    [InlineData("明天请提前到场，12:18:50统一开始。", "明天18:50")]
+    [InlineData("明天请提前到场，18:50+02:00在教室就座。", "明天18:50")]
+    public async Task SeparatedTimeDoesNotInventOrTruncateSourceFragments(string original, string excerpt)
+    {
+        using var client = new ChatCompletionAiProvider(new Handler((_, _) => Task.FromResult(Reply(WithStartTime(excerpt)))));
+        var response = await client.ExtractCandidatesAsync(new("deepseek", "test"), "synthetic-key",
+            new(original, Wednesday, China), Evidence);
+        var draft = Assert.Single(response.Events).Candidate;
+        Assert.Null(draft.StartsAt);
+        Assert.Contains(draft.Ambiguities, value => value.Contains("证据", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ContextReferencesCanNameTheSameMessageForBothParts()
+    {
+        const string text = "今天晚上请带好练习册，18:50在教室就座。";
+        var input = new AiInput(text, Wednesday, China) { Context = [new("E1", "S1", text, Wednesday, Evidence)] };
+        using var client = new ChatCompletionAiProvider(new Handler((_, _) => Task.FromResult(Reply("""
+            {"candidates":[{"title":"练习就座","category":"exam","action":"就座","location":null,
+            "start_refs":[{"evidence_id":"E1","quote":"今天晚上"},{"evidence_id":"E1","quote":"18:50"}],
+            "deadline_refs":[],"evidence_ids":["E1"],"certainty":"explicit","ambiguities":[],"change_kind":"new"}]}
+            """))));
+        var response = await client.ExtractCandidatesAsync(new("deepseek", "test"), "synthetic-key", input, Evidence);
+        var draft = Assert.Single(response.Events).Candidate;
+        Assert.Equal(DateTimeOffset.Parse("2026-11-11T10:50:00Z"), draft.StartsAt);
+        Assert.Equal("今天晚上 / 18:50", draft.StartText);
+        Assert.Equal(Evidence, Assert.Single(draft.Evidence));
+    }
+
+    [Theory]
+    [InlineData("今天", "2026-11-12T10:50:00Z")]
+    [InlineData("明天", "2026-11-13T10:50:00Z")]
+    [InlineData("后天", "2026-11-14T10:50:00Z")]
+    public async Task RelativeDatesUseTheMessageTimestampInItsConfiguredTimeZone(string day, string expected)
+    {
+        var sentAt = DateTimeOffset.Parse("2026-11-11T16:05:00Z");
+        var json = WithStartTime($"{day} / 18:50");
+        using var client = new ChatCompletionAiProvider(new Handler(async (request, ct) =>
+        {
+            using var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            var messages = payload.RootElement.GetProperty("messages");
+            Assert.Contains("发送时间和时区换算", messages[0].GetProperty("content").GetString());
+            using var input = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
+            Assert.Equal("2026-11-12T00:05:00+08:00", input.RootElement.GetProperty("sent_at").GetString());
+            Assert.Equal(China.Id, input.RootElement.GetProperty("time_zone").GetString());
+            return Reply(json);
+        }));
+        var response = await client.ExtractCandidatesAsync(new("deepseek", "test"), "synthetic-key",
+            new($"{day}请带练习册，18:50在合成教室集合。", sentAt, China), Evidence);
+        Assert.Equal(DateTimeOffset.Parse(expected), Assert.Single(response.Events).Candidate.StartsAt);
+    }
+
+    private static string WithStartTime(string excerpt) => Valid
+        .Replace("\"start_text\":null", "\"start_text\":" + JsonSerializer.Serialize(excerpt), StringComparison.Ordinal)
+        .Replace("\"deadline_text\":\"周五18点前\"", "\"deadline_text\":null", StringComparison.Ordinal);
+
+    [Theory]
     [InlineData("下周五18点前交作业", "周五18点前")]
     [InlineData("2026-11-13T18:00+02:00 交作业", "2026-11-13T18:00")]
     [InlineData("明天18点半交作业", "明天18点")]

@@ -58,6 +58,23 @@ public static partial class EventTimeParser
         catch (ArgumentOutOfRangeException) { return null; }
     }
 
+    internal static IEnumerable<(string Date, string Clock)> SplitDateAndClock(string excerpt)
+    {
+        var match = Expression().Match(excerpt.Normalize(NormalizationForm.FormKC).Trim());
+        if (!match.Success) yield break;
+        var date = match.Groups["dateCue"].Value;
+        var clock = match.Groups["clockCue"].Value;
+        var part = match.Groups["part"];
+        if (!part.Success)
+        {
+            yield return (date, clock);
+            yield break;
+        }
+
+        yield return (match.Value[..(part.Index + part.Length)], clock);
+        yield return (date, match.Value[part.Index..]);
+    }
+
     public static DateOnly? ParseDate(string excerpt, DateTimeOffset sentAt, TimeZoneInfo zone)
     {
         var match = DateExpression().Match(excerpt.Normalize(NormalizationForm.FormKC).Trim());
@@ -143,6 +160,6 @@ public static partial class EventTimeParser
     [GeneratedRegex(@"\A" + DatePattern + @"(?:\s*(?:凌晨|早上|上午|中午|下午|傍晚|晚上))?\s*(?:之前|以前|前|截止)?\z", RegexOptions.CultureInvariant)]
     private static partial Regex DateExpression();
 
-    [GeneratedRegex(@"\A" + DatePattern + @"[T ]*(?<part>凌晨|早上|上午|中午|下午|傍晚|晚上)?\s*(?<hour>[0-9]{1,2})(?::(?<minute>[0-9]{2})(?::(?<second>[0-9]{2}))?|[点时](?:(?<half>半)|(?<minute>[0-9]{1,2})分?)?)\s*(?<offset>Z|北京时间|UTC(?:[+-][0-9]{1,2}(?::[0-9]{2})?)?|[+-][0-9]{2}:[0-9]{2})?\s*(?:之前|以前|前|截止)?\z", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\A(?<dateCue>" + DatePattern + @")[T ]*(?<part>凌晨|早上|上午|中午|下午|傍晚|晚上)?\s*(?<clockCue>(?<hour>[0-9]{1,2})(?::(?<minute>[0-9]{2})(?::(?<second>[0-9]{2}))?|[点时](?:(?<half>半)|(?<minute>[0-9]{1,2})分?)?)\s*(?<offset>Z|北京时间|UTC(?:[+-][0-9]{1,2}(?::[0-9]{2})?)?|[+-][0-9]{2}:[0-9]{2})?\s*(?:之前|以前|前|截止)?)\z", RegexOptions.CultureInvariant)]
     private static partial Regex Expression();
 }
