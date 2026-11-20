@@ -205,9 +205,13 @@ public sealed class AiAnalysisLifecycleTests : IAsyncLifetime
             attempts.Add(clock.GetUtcNow());
             throw new AiFailureException("rate", true, TimeSpan.FromMinutes(8));
         }), clock);
-        var progress = new InlineProgress(text =>
+        var progress = new InlineProgress(update =>
         {
-            if (text.Contains("下次可重试")) clock.Advance(TimeSpan.FromMinutes(8));
+            if (update.Stage != AiAnalysisStage.Waiting) return;
+            Assert.Equal(clock.GetUtcNow().AddMinutes(8), update.ResumeAt);
+            Assert.Equal(0, update.Processed);
+            Assert.Equal(1, update.Total);
+            clock.Advance(TimeSpan.FromMinutes(8));
         });
         await AnalyzeHistoryAsync(runner, now, progress);
         Assert.Equal(new[] { now, now.AddMinutes(8), now.AddMinutes(16) }, attempts);
@@ -215,6 +219,33 @@ public sealed class AiAnalysisLifecycleTests : IAsyncLifetime
         Assert.Equal(3, stats.Requests);
         Assert.Equal(3, stats.MissingUsage);
         Assert.Equal(1, stats.Failed);
+    }
+
+    [Fact]
+    public async Task ManualProgressReportsSavedMessagesAndTheActualRequestInterval()
+    {
+        var now = DateTimeOffset.Parse("2026-11-20T10:00:00Z");
+        var clock = new TestClock(now);
+        await store.SaveBatchAsync([ManualMessage(1, now), ManualMessage(2, now)]);
+        var updates = new List<AiAnalysisProgress>();
+        var runner = new AiAnalysisRunner(store, new StubProvider((_, _, _) =>
+            Task.FromResult(new AiExtraction([], null))), clock);
+        await AnalyzeHistoryAsync(runner, now, new InlineProgress(update =>
+        {
+            updates.Add(update);
+            if (update.ResumeAt is { } resumeAt) clock.Advance(resumeAt - clock.GetUtcNow());
+        }));
+
+        Assert.All(updates, update => Assert.Equal(2, update.Total));
+        Assert.Equal(new[] { 0, 1 }, updates.Where(update => update.Stage == AiAnalysisStage.CloudExtraction)
+            .Select(update => update.Processed));
+        Assert.Equal(new[] { 0, 1 }, updates.Where(update => update.Stage == AiAnalysisStage.Saving)
+            .Select(update => update.Processed));
+        var waiting = Assert.Single(updates, update => update.Stage == AiAnalysisStage.Waiting);
+        Assert.Equal(1, waiting.Processed);
+        Assert.Equal(now.AddSeconds(3), waiting.ResumeAt);
+        Assert.Equal(2, updates[^1].Processed);
+        Assert.Equal(AiAnalysisStage.Idle, updates[^1].Stage);
     }
 
     [Fact]
@@ -229,9 +260,9 @@ public sealed class AiAnalysisLifecycleTests : IAsyncLifetime
         var first = await store.ReserveAsync(rows[0], Profile, null, now, zone, ct);
         Assert.NotNull(first.RequestId);
         var anotherProvider = new AiProfile("doubao", "synthetic-model");
-        var throttled = await store.ReserveAsync(rows[1], anotherProvider, null, now.AddSeconds(9), zone, ct);
+        var throttled = await store.ReserveAsync(rows[1], anotherProvider, null, now.AddSeconds(2), zone, ct);
         Assert.Null(throttled.RequestId);
-        Assert.Equal(now.AddSeconds(10), throttled.AvailableAt);
+        Assert.Equal(now.AddSeconds(3), throttled.AvailableAt);
         for (var index = 1; index < 100; index++)
         {
             var permit = await store.ReserveAsync(rows[index], anotherProvider, null, now.AddSeconds(11 * index), zone, ct);
@@ -281,7 +312,7 @@ public sealed class AiAnalysisLifecycleTests : IAsyncLifetime
         Assert.Equal(204, first.Items.Concat(second.Items).Select(row => row.Message.Id).Distinct().Count());
     }
 
-    private async Task AnalyzeHistoryAsync(AiAnalysisRunner runner, DateTimeOffset around, IProgress<string>? progress = null)
+    private async Task AnalyzeHistoryAsync(AiAnalysisRunner runner, DateTimeOffset around, IProgress<AiAnalysisProgress>? progress = null)
     {
         var previews = new List<AiPreview>();
         foreach (var scope in await store.ReadAiScopesAsync())
@@ -337,8 +368,8 @@ public sealed class AiAnalysisLifecycleTests : IAsyncLifetime
         public void Advance(TimeSpan elapsed) => current += elapsed;
     }
 
-    private sealed class InlineProgress(Action<string> report) : IProgress<string>
+    private sealed class InlineProgress(Action<AiAnalysisProgress> report) : IProgress<AiAnalysisProgress>
     {
-        public void Report(string value) => report(value);
+        public void Report(AiAnalysisProgress value) => report(value);
     }
 }

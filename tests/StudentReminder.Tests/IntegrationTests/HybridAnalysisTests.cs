@@ -227,6 +227,8 @@ public sealed class HybridAnalysisTests : IAsyncLifetime
     public async Task IncompleteBatchWaitsForItsDeadlineAndPausePreventsSending(bool pause)
     {
         var now = DateTimeOffset.UtcNow;
+        CloudBatchSettings settings = new();
+        Assert.Equal(15, settings.WaitSeconds);
         var since = now.AddMinutes(-6);
         var scopes = await SeedAutomaticAsync(since, ("group", "notice", "合成公告：图书室调整开放安排"));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -234,24 +236,27 @@ public sealed class HybridAnalysisTests : IAsyncLifetime
         var calls = 0;
         var queued = 0;
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var progress = new InlineProgress(status =>
+        var progress = new InlineProgress(update =>
         {
-            if (status.StartsWith("本批云端提取完成", StringComparison.Ordinal)) completed.SetResult();
-            if (!status.StartsWith("本地排队", StringComparison.Ordinal)) return;
+            if (update.Stage == AiAnalysisStage.LocalScreening) clock.Now = now.AddSeconds(10);
+            if (update.Status.StartsWith("本批分析完成", StringComparison.Ordinal)) completed.SetResult();
+            if (update.Stage != AiAnalysisStage.BatchQueue) return;
             Assert.Equal(0, calls);
+            Assert.Equal(now.AddSeconds(10), clock.GetUtcNow());
+            Assert.Equal(now.AddSeconds(15), update.ResumeAt);
             queued++;
             if (pause) timeout.Cancel();
-            clock.Now = now.AddMinutes(2);
+            clock.Now = now.AddSeconds(15);
         });
         using var provider = new ChatCompletionAiProvider(new Handler((_, _) =>
         {
             Assert.Equal(1, queued);
-            Assert.Equal(now.AddMinutes(2), clock.GetUtcNow());
+            Assert.Equal(now.AddSeconds(15), clock.GetUtcNow());
             calls++;
             return Task.FromResult(Reply("""{"jobs":[{"job_id":"J1","candidates":[]}]}"""));
         }));
         var run = new AiAnalysisRunner(store, provider, clock, new SkipAll()).RunAutomaticAsync(Profile, "synthetic-key",
-            scopes, since, Zone, progress, timeout.Token, "synthetic", new(4, 120));
+            scopes, since, Zone, progress, timeout.Token, "synthetic", settings);
         if (!pause)
         {
             await completed.Task.WaitAsync(timeout.Token);
@@ -278,15 +283,15 @@ public sealed class HybridAnalysisTests : IAsyncLifetime
         var clock = new BatchClock(now);
         var revoked = false;
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var progress = new InlineProgress(status =>
+        var progress = new InlineProgress(update =>
         {
-            if (!revoked && status.StartsWith("本地排队 2 条", StringComparison.Ordinal))
+            if (!revoked && update.Stage == AiAnalysisStage.BatchQueue && update.Status.StartsWith("本地排队 2 条", StringComparison.Ordinal))
             {
                 store.SelectConversationsAsync(source.Id, ["allowed"], timeout.Token).GetAwaiter().GetResult();
                 revoked = true;
                 clock.Now = now.AddMinutes(2);
             }
-            if (status.StartsWith("本批云端提取完成", StringComparison.Ordinal)) completed.TrySetResult();
+            if (update.Status.StartsWith("本批分析完成", StringComparison.Ordinal)) completed.TrySetResult();
         });
         var outbound = new List<string>();
         using var provider = new ChatCompletionAiProvider(new Handler(async (request, ct) =>
@@ -452,8 +457,8 @@ public sealed class HybridAnalysisTests : IAsyncLifetime
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
-    private sealed class InlineProgress(Action<string> report) : IProgress<string>
+    private sealed class InlineProgress(Action<AiAnalysisProgress> report) : IProgress<AiAnalysisProgress>
     {
-        public void Report(string value) => report(value);
+        public void Report(AiAnalysisProgress value) => report(value);
     }
 }

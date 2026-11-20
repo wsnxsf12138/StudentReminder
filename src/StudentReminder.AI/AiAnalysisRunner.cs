@@ -22,6 +22,11 @@ public sealed record AiJointPreview(AiPreview Anchor, IReadOnlyList<AiWorkItem> 
     }
 }
 
+public enum AiAnalysisStage { Idle, LocalScreening, BatchQueue, Waiting, CloudExtraction, Saving }
+
+public sealed record AiAnalysisProgress(string Status, AiAnalysisStage Stage = AiAnalysisStage.Idle,
+    DateTimeOffset? ResumeAt = null, int Processed = 0, int? Total = null);
+
 public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provider, TimeProvider? clock = null,
     ILocalTriage? localTriage = null)
 {
@@ -31,7 +36,7 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
     private (string Key, LocalTriageDecision Decision)? lastDecision;
 
     public Task RunAutomaticAsync(AiProfile profile, string key, IReadOnlyList<string> scopes, DateTimeOffset since,
-        TimeZoneInfo zone, IProgress<string>? progress, CancellationToken ct, string? localModelPath = null,
+        TimeZoneInfo zone, IProgress<AiAnalysisProgress>? progress, CancellationToken ct, string? localModelPath = null,
         CloudBatchSettings? batch = null) =>
         RunExclusiveAsync(profile, key, async () =>
         {
@@ -46,7 +51,7 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
                     .ConfigureAwait(false);
                 return;
             }
-            progress?.Report("自动分析已开启，等待授权会话的新消息。");
+            progress?.Report(new("自动分析已开启，等待授权会话的新消息。"));
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
@@ -69,23 +74,23 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
 
     private async Task RunBatchedAsync(IAiBatchProvider batchProvider, AiProfile profile, string key,
         IReadOnlyList<string> scopeIds, DateTimeOffset since, TimeZoneInfo zone, string modelPath, CloudBatchSettings settings,
-        IProgress<string>? progress, CancellationToken ct)
+        IProgress<AiAnalysisProgress>? progress, CancellationToken ct)
     {
         var queued = new List<QueuedJob>();
-        DateTimeOffset? serviceAvailableAt = null;
-        progress?.Report($"自动分析已开启。单个会话满 {settings.Count} 条或等待 {settings.WaitSeconds} 秒提交一批。");
+        (DateTimeOffset At, bool DailyLimit)? serviceWait = null;
+        progress?.Report(new("自动分析已开启，等待授权会话的新消息。"));
         while (true)
         {
             ct.ThrowIfCancellationRequested();
             var now = time.GetUtcNow();
-            if (serviceAvailableAt is null || serviceAvailableAt <= now)
+            if (serviceWait is null || serviceWait.Value.At <= now)
             {
                 var ready = ReadyBatch(queued, settings, now);
                 if (ready.Length != 0)
                 {
-                    serviceAvailableAt = await SendBatchAsync(batchProvider, ready.Select(row => row.Job).ToArray(),
+                    serviceWait = await SendBatchAsync(batchProvider, ready.Select(row => row.Job).ToArray(),
                         profile, key, since, zone, progress, ct).ConfigureAwait(false);
-                    if (serviceAvailableAt is null)
+                    if (serviceWait is null)
                         foreach (var row in ready) queued.Remove(row);
                     continue;
                 }
@@ -99,26 +104,31 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
                 {
                     var current = await store.ReadAuthorizedAsync(item.Scope, item.Message.Id, since, ct).ConfigureAwait(false);
                     if (current is null || current.Status is "empty" or "extracted" or "filtered" or "failed") continue;
+                    var startedAt = time.GetUtcNow();
                     var job = await PrepareHybridAsync(current, AnalysisText.Prepare(current.Message.Text), since, zone,
                         modelPath, progress, ct).ConfigureAwait(false);
-                    if (job is not null) queued.Add(new(job, time.GetUtcNow()));
+                    if (job is not null) queued.Add(new(job, startedAt));
                     now = time.GetUtcNow();
-                    if ((serviceAvailableAt is null || serviceAvailableAt <= now) && ReadyBatch(queued, settings, now).Length != 0)
+                    if ((serviceWait is null || serviceWait.Value.At <= now) && ReadyBatch(queued, settings, now).Length != 0)
                         break;
                 }
             }
 
             now = time.GetUtcNow();
-            var canSend = serviceAvailableAt is null || serviceAvailableAt <= now;
+            var canSend = serviceWait is null || serviceWait.Value.At <= now;
             if (canSend && ReadyBatch(queued, settings, now).Length != 0) continue;
             var poll = now.AddSeconds(3);
             if (queued.Count != 0)
             {
                 var due = queued[0].QueuedAt.AddSeconds(settings.WaitSeconds);
-                var wake = canSend ? due : serviceAvailableAt!.Value;
+                var wake = canSend ? due : serviceWait!.Value.At;
                 if (wake > now && wake < poll) poll = wake;
-                progress?.Report(canSend ? $"本地排队 {queued.Count} 条，最早一批预计 {TimeZoneInfo.ConvertTime(due, zone):HH:mm:ss} 提交。"
-                    : $"本地排队 {queued.Count} 条，云端暂缓至 {TimeZoneInfo.ConvertTime(wake, zone):MM-dd HH:mm:ss}。");
+                progress?.Report(canSend
+                    ? new($"本地排队 {queued.Count} 条，同一会话凑满 {settings.Count} 条即可提交。",
+                        AiAnalysisStage.BatchQueue, due)
+                    : new(serviceWait!.Value.DailyLimit
+                            ? $"本地排队 {queued.Count} 条，已达到今天的 {AiLimits.DailyRequests} 次提取上限。"
+                            : $"本地排队 {queued.Count} 条，等待请求间隔或服务恢复。", AiAnalysisStage.Waiting, wake));
             }
             await WaitUntilAsync(poll, ct).ConfigureAwait(false);
         }
@@ -129,21 +139,28 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
             .FirstOrDefault(group => group.Count() >= settings.Count || group.First().QueuedAt.AddSeconds(settings.WaitSeconds) <= now)
             ?.Take(settings.Count).ToArray() ?? [];
 
-    private async Task<DateTimeOffset?> SendBatchAsync(IAiBatchProvider batchProvider, IReadOnlyList<AiBatchJob> jobs,
-        AiProfile profile, string key, DateTimeOffset since, TimeZoneInfo zone, IProgress<string>? progress, CancellationToken ct)
+    private async Task<(DateTimeOffset At, bool DailyLimit)?> SendBatchAsync(IAiBatchProvider batchProvider, IReadOnlyList<AiBatchJob> jobs,
+        AiProfile profile, string key, DateTimeOffset since, TimeZoneInfo zone, IProgress<AiAnalysisProgress>? progress, CancellationToken ct)
     {
         var reservation = await store.ReserveBatchAsync(jobs, profile, since, time.GetUtcNow(), zone, ct).ConfigureAwait(false);
-        if (reservation.DailyLimit) progress?.Report("已达到今天的 100 次提取请求上限。");
-        if (reservation.RequestId is not { } requestId) return reservation.AvailableAt;
+        if (reservation.RequestId is not { } requestId)
+        {
+            if (reservation.AvailableAt is { } available) return (available, reservation.DailyLimit);
+            progress?.Report(new("队列中的消息状态已变化，等待授权会话的新消息。"));
+            return null;
+        }
         ct.ThrowIfCancellationRequested();
-        progress?.Report($"正在云端提取同一会话的 {reservation.Attempts.Count} 条消息…");
+        progress?.Report(new($"正在云端提取同一会话的 {reservation.Attempts.Count} 条消息…",
+            AiAnalysisStage.CloudExtraction));
         try
         {
             var result = await batchProvider.ExtractBatchAsync(profile, key, reservation.Attempts.Select(row => row.Job).ToArray(),
                 ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
+            progress?.Report(new("正在保存分析结果…", AiAnalysisStage.Saving));
             await store.CompleteBatchAsync(reservation, result, since, ct).ConfigureAwait(false);
-            progress?.Report("本批云端提取完成，可到「事项」查看待审核候选。");
+            progress?.Report(new(!result.Results.Any(events => events.Count != 0) ? "本批分析完成，未识别到事项。"
+                : "本批云端提取完成，可到「事项」查看待审核候选。"));
         }
         catch (AiFailureException error)
         {
@@ -155,12 +172,16 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
             var cooldown = error.Code == "rate" || error.RetryAfter.HasValue ? latest : (DateTimeOffset?)null;
             await store.RecordBatchFailureAsync(requestId, failures, error, cooldown, ct).ConfigureAwait(false);
             if (!error.Retryable) throw;
-            progress?.Report(AiFailureException.Describe(error.Code) + " 本批未完成，可重试的消息会重新排队。");
+            var firstRetry = failures.Min(row => row.RetryAt);
+            var status = AiFailureException.Describe(error.Code);
+            progress?.Report(firstRetry is null
+                ? new(status + " 本批已用完重试次数。")
+                : new(status + " 等待重试，可重试的消息会重新排队。", AiAnalysisStage.Waiting, firstRetry));
         }
         return null;
     }
 
-    public Task RunCombinedAsync(AiProfile profile, string key, AiJointPreview preview, IProgress<string>? progress,
+    public Task RunCombinedAsync(AiProfile profile, string key, AiJointPreview preview, IProgress<AiAnalysisProgress>? progress,
         CancellationToken ct) => RunExclusiveAsync(profile, key, async () =>
     {
         while (true)
@@ -173,21 +194,25 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
     });
 
     public Task RunManualAsync(AiProfile profile, string key, IReadOnlyList<AiPreview> previews, TimeZoneInfo zone,
-        IProgress<string>? progress, CancellationToken ct) =>
+        IProgress<AiAnalysisProgress>? progress, CancellationToken ct) =>
         RunExclusiveAsync(profile, key, async () =>
         {
-            foreach (var preview in previews.DistinctBy(value => value.Work.Message.Id))
+            var unique = previews.DistinctBy(value => value.Work.Message.Id).ToArray();
+            for (var index = 0; index < unique.Length; index++)
             {
                 while (true)
                 {
                     ct.ThrowIfCancellationRequested();
-                    var outcome = await ProcessAsync(preview, profile, key, null, zone, progress, ct).ConfigureAwait(false);
+                    var outcome = await ProcessAsync(unique[index], profile, key, null, zone, progress, ct,
+                        processed: index, total: unique.Length).ConfigureAwait(false);
                     if (outcome.DailyLimit) return;
                     if (outcome.AvailableAt is not { } next) break;
                     await WaitUntilAsync(next, ct).ConfigureAwait(false);
                 }
             }
-            progress?.Report("本批手动分析结束。可查看事项或刷新分析状态。");
+            if (unique.Length != 0)
+                progress?.Report(new("本批手动分析结束。可查看事项或刷新分析状态。",
+                    Processed: unique.Length, Total: unique.Length));
         });
 
     private async Task RunExclusiveAsync(AiProfile profile, string key, Func<Task> run)
@@ -206,9 +231,12 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
     }
 
     private async Task<ProcessOutcome> ProcessAsync(AiPreview preview, AiProfile profile, string key,
-        DateTimeOffset? since, TimeZoneInfo zone, IProgress<string>? progress, CancellationToken ct,
-        string? localModelPath = null, AiJointPreview? joint = null)
+        DateTimeOffset? since, TimeZoneInfo zone, IProgress<AiAnalysisProgress>? progress, CancellationToken ct,
+        string? localModelPath = null, AiJointPreview? joint = null, int processed = 0, int? total = null)
     {
+        void Report(string status, AiAnalysisStage stage = AiAnalysisStage.Idle, DateTimeOffset? resumeAt = null) =>
+            progress?.Report(new(status, stage, resumeAt, processed, total));
+
         var item = await store.ReadAuthorizedAsync(preview.Work.Scope, preview.Work.Message.Id, since, ct).ConfigureAwait(false);
         if (item is null || item.Status is "empty" or "extracted") return default;
         var prepared = AnalysisText.Prepare(item.Message.Text);
@@ -221,7 +249,7 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
             input = AnalysisContext.Create(item, context, zone);
             if (ChatCompletionAiProvider.PreviewInput(input) != ChatCompletionAiProvider.PreviewInput(joint.Input))
             {
-                progress?.Report("消息已变化，请重新预览联合分析。");
+                Report("消息已变化，请重新预览联合分析。");
                 return default;
             }
         }
@@ -238,24 +266,28 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
             return default;
         }
         var permit = await store.ReserveAsync(item, profile, since, time.GetUtcNow(), zone, ct, context).ConfigureAwait(false);
-        if (permit.DailyLimit) progress?.Report("已达到今天的 100 次提取上限。");
+        if (permit.DailyLimit) Report($"已达到今天的 {AiLimits.DailyRequests} 次提取上限。");
         if (permit.RequestId is not { } requestId)
         {
-            if (!permit.DailyLimit && permit.AvailableAt is { } available && available - time.GetUtcNow() > AiLimits.RequestInterval)
-                progress?.Report($"服务暂缓发送，{TimeZoneInfo.ConvertTime(available, zone):MM-dd HH:mm:ss} 后可继续。");
+            if (!permit.DailyLimit && permit.AvailableAt is { } available)
+                Report("等待请求间隔或服务恢复。", AiAnalysisStage.Waiting, available);
             if (joint is not null && permit.AvailableAt is null)
-                progress?.Report("消息授权或状态已变化，请刷新并重新预览。");
+                Report("消息授权或状态已变化，请刷新并重新预览。");
+            else if (since.HasValue && permit.AvailableAt is null && localModelPath is not null)
+                Report("消息状态已变化，等待授权会话的新消息。");
             return new(permit.AvailableAt, permit.DailyLimit, permit.AvailableAt.HasValue);
         }
 
         ct.ThrowIfCancellationRequested();
-        progress?.Report("正在分析已授权的消息…");
+        Report("正在云端提取事项…", AiAnalysisStage.CloudExtraction);
         try
         {
             var result = await provider.ExtractCandidatesAsync(profile, key, input, item.Evidence, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
+            Report("正在保存分析结果…", AiAnalysisStage.Saving);
             await store.CompleteAsync(item, requestId, result, since, ct, context).ConfigureAwait(false);
-            progress?.Report(result.Events.Count == 0 ? "分析完成，未识别到事项。" : "分析完成，请到「事项」审核候选。");
+            if (total.HasValue) processed++;
+            Report(result.Events.Count == 0 ? "分析完成，未识别到事项。" : "分析完成，请到「事项」审核候选。");
             return default;
         }
         catch (AiFailureException error)
@@ -266,22 +298,27 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
             DateTimeOffset? providerAvailableAt = error.Code == "rate" || error.RetryAfter.HasValue ? nextAttempt : null;
             await store.RecordFailureAsync(item.Message.Id, requestId, error, retryAt, providerAvailableAt, ct).ConfigureAwait(false);
             if (!error.Retryable) throw;
-            var retryLabel = retryAt is { } next
-                ? $" 下次可重试：{TimeZoneInfo.ConvertTime(next, zone):MM-dd HH:mm:ss}。" : " 已用完本轮重试。";
-            progress?.Report(AiFailureException.Describe(error.Code) + retryLabel);
+            var failure = AiFailureException.Describe(error.Code);
+            if (retryAt is { } retry)
+                Report(failure + " 等待重试。", AiAnalysisStage.Waiting, retry);
+            else
+            {
+                if (total.HasValue) processed++;
+                Report(failure + " 已用完本轮重试。");
+            }
             return new(retryAt, false, false);
         }
     }
 
     private async Task<AiBatchJob?> PrepareHybridAsync(AiWorkItem item, string prepared, DateTimeOffset since,
-        TimeZoneInfo zone, string modelPath, IProgress<string>? progress, CancellationToken ct)
+        TimeZoneInfo zone, string modelPath, IProgress<AiAnalysisProgress>? progress, CancellationToken ct)
     {
         var nearby = await store.ReadNearbyAsync(item, since, ct).ConfigureAwait(false);
         var decision = await ReadLocalDecisionAsync(modelPath, item, nearby, progress, ct).ConfigureAwait(false);
         if (!decision.Relevant && !AnalysisText.HasProtectedSignal(prepared))
         {
             await store.MarkFilteredAsync(item.Message.Id, ct, "local_filtered").ConfigureAwait(false);
-            progress?.Report("本地初筛已跳过一条消息，可在历史消息中查看或手动分析。");
+            progress?.Report(new("本地初筛已跳过一条消息，可在历史消息中查看或手动分析。"));
             return null;
         }
         var related = decision.Related.Select(index => nearby[index - 1]).ToList();
@@ -302,12 +339,12 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
     }
 
     private async Task<LocalTriageDecision> ReadLocalDecisionAsync(string path, AiWorkItem item,
-        IReadOnlyList<AiWorkItem> nearby, IProgress<string>? progress, CancellationToken ct)
+        IReadOnlyList<AiWorkItem> nearby, IProgress<AiAnalysisProgress>? progress, CancellationToken ct)
     {
         if (localTriage is null) throw new AiFailureException("local", false);
         var identity = SourceKeys.Hash(nearby.Prepend(item).SelectMany(row => new[] { row.Message.Id, row.Message.Text }).ToArray());
         if (lastDecision is { } cached && cached.Key == identity) return cached.Decision;
-        progress?.Report("正在本机筛选消息并查找关联前文…");
+        progress?.Report(new("正在本机筛选消息并查找关联前文…", AiAnalysisStage.LocalScreening));
         var result = await localTriage.EvaluateAsync(path, item, nearby, ct).ConfigureAwait(false);
         if (result.Related.Count >= AnalysisContext.MaxMessages || result.Related.Any(index => index < 1 || index > nearby.Count) ||
             result.Related.Distinct().Count() != result.Related.Count) throw new AiFailureException("local_format", false);

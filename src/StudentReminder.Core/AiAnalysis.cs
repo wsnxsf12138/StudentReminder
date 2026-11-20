@@ -20,7 +20,7 @@ public sealed record AiEvidenceText(string Id, string Speaker, string Text, Date
 
 public sealed record HybridAnalysisSettings(bool Enabled = false, string? ModelPath = null, CloudBatchSettings? Batch = null);
 
-public sealed record CloudBatchSettings(int Count = 4, int WaitSeconds = 120)
+public sealed record CloudBatchSettings(int Count = 4, int WaitSeconds = 15)
 {
     public void Validate()
     {
@@ -135,5 +135,5 @@ public static class AiLimits
     public const int MaxOutputTokens = 800;
     public const int DailyRequests = 100;
     public const int MaxAttempts = 3;
-    public static readonly TimeSpan RequestInterval = TimeSpan.FromSeconds(10);
+    public static readonly TimeSpan RequestInterval = TimeSpan.FromSeconds(3);
 }

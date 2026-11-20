@@ -103,7 +103,7 @@
               <TextBox x:Name="BatchCountBox" Width="56" MaxLength="1" Text="4"
                        AutomationProperties.Name="每批主消息条数"/>
               <TextBlock Text="最长等待（秒）" VerticalAlignment="Center" Margin="16,0,8,0"/>
-              <TextBox x:Name="BatchWaitBox" Width="78" MaxLength="3" Text="120"
+              <TextBox x:Name="BatchWaitBox" Width="78" MaxLength="3"
                        AutomationProperties.Name="批次最长等待秒数"/>
             </WrapPanel>
             <TextBlock Text="按会话分别排队，满足条数或等待时间就提交。暂停和退出后，未提交的消息留在历史消息里。"
@@ -198,6 +198,9 @@
                  Tag="{x:Static local:StatusGlyph.Paused}" />
           <TextBlock x:Name="RunStatus" Text="分析已暂停。" TextWrapping="Wrap" Foreground="#0F766E" AutomationProperties.AutomationId="AiRunStatus"/>
         </DockPanel>
+        <ProgressBar x:Name="AnalysisProgressBar" Height="6" Margin="0,6,0,2" Visibility="Collapsed"
+                     Foreground="#0F766E" Background="#DEE6ED" Focusable="False"
+                     AutomationProperties.Name="AI 分析进度" AutomationProperties.AutomationId="AiAnalysisProgress"/>
         <TextBlock x:Name="UsageLabel" TextWrapping="Wrap" Margin="0,4,0,0" FontSize="12" Foreground="#475569"/>
       </StackPanel>
     </DockPanel>

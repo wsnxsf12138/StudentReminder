@@ -20,9 +20,11 @@ public partial class AiAnalysisWindow : Window
     private readonly AiAnalysisRunner runner;
     private readonly TimeZoneInfo zone = TimeZoneInfo.Local;
     private readonly DispatcherTimer statsTimer = new() { Interval = TimeSpan.FromSeconds(3) };
+    private readonly DispatcherTimer countdownTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly CancellationTokenSource lifetime = new();
     private CancellationTokenSource? operationCancellation;
     private Task? operation;
+    private AiAnalysisProgress? analysisProgress;
     private bool sourceChanging;
     private bool updatingControls;
     private bool ready;
@@ -39,6 +41,7 @@ public partial class AiAnalysisWindow : Window
         this.tokens = tokens;
         runner = new(repository, provider, localTriage: localTriage);
         InitializeComponent();
+        countdownTimer.Tick += (_, _) => UpdateAnalysisStatus();
     }
 
     public bool IsBusy => operation is { IsCompleted: false };
@@ -410,14 +413,54 @@ public partial class AiAnalysisWindow : Window
         return dialog.ShowDialog() == true;
     }
 
-    private Progress<string> MakeProgress(CancellationToken ct) => new(text =>
+    private Progress<AiAnalysisProgress> MakeProgress(CancellationToken ct) => new(update =>
     {
-        if (!ct.IsCancellationRequested && IsLoaded) RunStatus.Text = text;
+        if (ct.IsCancellationRequested || !IsLoaded || operationCancellation?.Token != ct) return;
+        analysisProgress = update;
+        AnalysisProgressBar.Visibility = update.Stage != AiAnalysisStage.Idle || update.Total.HasValue
+            ? Visibility.Visible : Visibility.Collapsed;
+        AnalysisProgressBar.IsIndeterminate = !update.Total.HasValue && update.Stage != AiAnalysisStage.Idle;
+        AnalysisProgressBar.Maximum = update.Total ?? 1;
+        AnalysisProgressBar.Value = update.Processed;
+        countdownTimer.IsEnabled = update.ResumeAt.HasValue && update.ResumeAt.Value > DateTimeOffset.UtcNow;
+        UpdateAnalysisStatus();
     });
+
+    private void UpdateAnalysisStatus()
+    {
+        if (analysisProgress is not { } update) return;
+        var status = update.Status;
+        if (update.Total is { } total) status += $" 已处理 {update.Processed}/{total} 条。";
+        if (update.ResumeAt is { } resumeAt)
+        {
+            var remaining = resumeAt - DateTimeOffset.UtcNow;
+            if (remaining > TimeSpan.Zero)
+            {
+                var seconds = (int)Math.Ceiling(remaining.TotalSeconds);
+                var duration = seconds < 60 ? $"{seconds} 秒" : $"{seconds / 60} 分 {seconds % 60:D2} 秒";
+                status += update.Stage == AiAnalysisStage.BatchQueue ? $" 最多约 {duration} 后可提交。" : $" 约 {duration} 后可继续。";
+            }
+            else
+            {
+                countdownTimer.Stop();
+                status += " 即将继续…";
+            }
+        }
+        RunStatus.Text = status;
+    }
+
+    private void ResetAnalysisProgress()
+    {
+        countdownTimer.Stop();
+        analysisProgress = null;
+        AnalysisProgressBar.Visibility = Visibility.Collapsed;
+        AnalysisProgressBar.IsIndeterminate = false;
+    }
 
     private async Task RunAsync(Func<CancellationToken, Task> action)
     {
         if (operation is not null || sourceChanging || lifetime.IsCancellationRequested) return;
+        ResetAnalysisProgress();
         RunStatusIcon.Tag = StatusGlyph.None;
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         operationCancellation = cancellation;
@@ -445,12 +488,18 @@ public partial class AiAnalysisWindow : Window
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (AiFailureException error)
         {
+            ResetAnalysisProgress();
             RunStatusIcon.Tag = StatusGlyph.Failure;
             RunStatus.Text = AiFailureException.Describe(error.Code) + " 分析已暂停。";
         }
-        catch (ArgumentException error) { RunStatus.Text = error.Message; }
+        catch (ArgumentException error)
+        {
+            ResetAnalysisProgress();
+            RunStatus.Text = error.Message;
+        }
         catch (Exception)
         {
+            ResetAnalysisProgress();
             RunStatusIcon.Tag = StatusGlyph.Failure;
             RunStatus.Text = "操作未完成，请检查本地数据库或凭据。分析已暂停。";
         }
@@ -464,6 +513,7 @@ public partial class AiAnalysisWindow : Window
 
     private async Task CancelOperationAsync()
     {
+        ResetAnalysisProgress();
         operationCancellation?.Cancel();
         if (operation is { } task) await task;
         // RunAsync also clears the operation and restores the controls on the dispatcher.
@@ -525,6 +575,7 @@ public partial class AiAnalysisWindow : Window
     {
         lifetime.Cancel();
         statsTimer.Stop();
+        countdownTimer.Stop();
         statsTimer.Tick -= StatsTimer_Tick;
         provider.Dispose();
         localTriage.Dispose();
