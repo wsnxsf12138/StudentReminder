@@ -3,17 +3,13 @@ using System.Text;
 namespace StudentReminder.QqLocal;
 
 /// <summary>
-/// Minimal protobuf wire-format reader for extracting QQ NT message text. QQ encodes a
-/// message body in the numeric column "40800" as a nested protobuf; the plain-text of each
-/// segment lives in the length-delimited field 45101. We walk nested messages recursively,
-/// concatenating every 45101 field, and tolerate unknown fields instead of failing.
+/// Minimal protobuf wire-format reader for extracting QQ NT message text.
 /// </summary>
 public static class ProtoReader
 {
     private const int TextField = 45101;
     private const int MaxDepth = 24;
 
-    /// <summary>Concatenate every 45101 text field found at any nesting depth.</summary>
     public static string ExtractText(ReadOnlySpan<byte> data)
     {
         var sb = new StringBuilder();
@@ -30,7 +26,9 @@ public static class ProtoReader
             var (tag, tagBytes) = ReadVarint(data[pos..]);
             if (tagBytes == 0) return;
             pos += tagBytes;
-            var fieldNumber = (int)(tag >> 3);
+            var rawFieldNumber = tag >> 3;
+            if (rawFieldNumber is 0 or > 536870911UL) return;
+            var fieldNumber = (int)rawFieldNumber;
             var wireType = (int)(tag & 0x7);
             switch (wireType)
             {
@@ -45,10 +43,13 @@ public static class ProtoReader
                     break;
                 case 2:
                     var (len, lenBytes) = ReadVarint(data[pos..]);
-                    if (lenBytes == 0 || (long)len > data.Length - pos - lenBytes) return;
+                    if (lenBytes == 0) return;
+                    var remaining = data.Length - pos - lenBytes;
+                    if (remaining < 0 || len > (ulong)remaining) return;
                     pos += lenBytes;
-                    var payload = data.Slice(pos, (int)len);
-                    pos += (int)len;
+                    var length = (int)len;
+                    var payload = data.Slice(pos, length);
+                    pos += length;
                     if (fieldNumber == TextField)
                     {
                         sb.Append(Encoding.UTF8.GetString(payload));
@@ -72,7 +73,7 @@ public static class ProtoReader
     {
         if (data.Length == 0) return false;
         var (tag, consumed) = ReadVarint(data);
-        return consumed != 0 && (tag & 0x7) <= 5 && (tag >> 3) != 0;
+        return consumed != 0 && (tag & 0x7) <= 5 && (tag >> 3) is > 0 and <= 536870911UL;
     }
 
     private static (ulong Value, int Consumed) ReadVarint(ReadOnlySpan<byte> data)

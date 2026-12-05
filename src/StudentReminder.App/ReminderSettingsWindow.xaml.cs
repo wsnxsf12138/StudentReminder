@@ -13,6 +13,7 @@ public partial class ReminderSettingsWindow : Window
     private readonly Action openSources;
     private readonly Action openAi;
     private readonly Func<Task<CacheRemovalResult>> clearCache;
+    private readonly CancellationTokenSource lifetime = new();
     private bool? startup;
 
     internal ReminderSettingsWindow(SqliteMessageRepository store, ReminderPreferences preferences, bool defaultDataDirectory,
@@ -40,6 +41,7 @@ public partial class ReminderSettingsWindow : Window
         else StartupBox.ToolTip = "登录启动仅适用于默认数据目录。";
         StartupBox.IsEnabled = startup.HasValue;
         StartupBox.IsChecked = startup == true;
+        Closed += (_, _) => lifetime.Cancel();
     }
 
     private async void Save_Click(object sender, RoutedEventArgs e)
@@ -55,7 +57,7 @@ public partial class ReminderSettingsWindow : Window
                 BeforeStartMinutes = ParseRules(StartRules.Text), BeforeDeadlineMinutes = ParseRules(DeadlineRules.Text),
                 DigestTime = time, CloseToTray = CloseToTray.IsChecked == true
             };
-            await Task.Run(() => store.SaveReminderPreferencesAsync(preferences));
+            await Task.Run(() => store.SaveReminderPreferencesAsync(preferences, lifetime.Token), lifetime.Token);
             changed(preferences);
             if (startup is { } previous && previous != requestedStartup)
             {
@@ -80,7 +82,7 @@ public partial class ReminderSettingsWindow : Window
     }
 
     private static int[] ParseRules(string text) => string.IsNullOrWhiteSpace(text) ? [] :
-        text.Split([',', '，'], StringSplitOptions.TrimEntries).Select(value =>
+        text.Split([',', '，'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(value =>
             int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var minutes)
                 ? minutes : throw new ArgumentException("提醒时间请输入用逗号分隔的整数分钟。")).ToArray();
 

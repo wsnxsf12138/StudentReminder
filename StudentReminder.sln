@@ -37,6 +37,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "StudentReminder.QqLocalProb
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "StudentReminder.QqLocal.Adapter", "src\StudentReminder.QqLocal.Adapter\StudentReminder.QqLocal.Adapter.csproj", "{DE40F8E3-F20F-4372-9AF5-01451348B502}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "StudentReminder.LocalDb.Common", "src\StudentReminder.LocalDb.Common\StudentReminder.LocalDb.Common.csproj", "{D6C13723-656A-4417-A008-7998F103427E}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -215,6 +217,18 @@ Global
 		{DE40F8E3-F20F-4372-9AF5-01451348B502}.Release|x64.Build.0 = Release|Any CPU
 		{DE40F8E3-F20F-4372-9AF5-01451348B502}.Release|x86.ActiveCfg = Release|Any CPU
 		{DE40F8E3-F20F-4372-9AF5-01451348B502}.Release|x86.Build.0 = Release|Any CPU
+		{D6C13723-656A-4417-A008-7998F103427E}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D6C13723-656A-4417-A008-7998F103427E}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D6C13723-656A-4417-A008-7998F103427E}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{D6C13723-656A-4417-A008-7998F103427E}.Debug|x64.Build.0 = Debug|Any CPU
+		{D6C13723-656A-4417-A008-7998F103427E}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{D6C13723-656A-4417-A008-7998F103427E}.Debug|x86.Build.0 = Debug|Any CPU
+		{D6C13723-656A-4417-A008-7998F103427E}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D6C13723-656A-4417-A008-7998F103427E}.Release|Any CPU.Build.0 = Release|Any CPU
+		{D6C13723-656A-4417-A008-7998F103427E}.Release|x64.ActiveCfg = Release|Any CPU
+		{D6C13723-656A-4417-A008-7998F103427E}.Release|x64.Build.0 = Release|Any CPU
+		{D6C13723-656A-4417-A008-7998F103427E}.Release|x86.ActiveCfg = Release|Any CPU
+		{D6C13723-656A-4417-A008-7998F103427E}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -234,5 +248,6 @@ Global
 		{8BC04870-40E0-4BD1-A0E5-340B53C3710D} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{E79C85FE-AF44-47C9-A666-39963D6CE29A} = {07C2787E-EAC7-C090-1BA3-A61EC2A24D84}
 		{DE40F8E3-F20F-4372-9AF5-01451348B502} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{D6C13723-656A-4417-A008-7998F103427E} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal

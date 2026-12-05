@@ -1,5 +1,5 @@
 ﻿AI 学生事务助理 — 第三方声明
-适用版本 0.6.13-alpha，Windows x64 自包含便携包。
+适用版本 0.6.18-alpha，Windows x64 自包含便携包。
 
 分发说明
 本项目按 GPL-3.0 发布，见 LICENSE。对应源码与构建步骤见 source/SOURCE-README.txt。
@@ -84,3 +84,5 @@ MIT 原文取自本机 Microsoft.NETCore.App.Runtime.win-x64 10.0.14 的 LICENSE
 Apache-2.0 和 GPL-3.0 原文取自 Apache 软件基金会和 GNU 项目。
 Qwen 许可原文取自 Qwen 官方 ModelScope 仓库，含 Alibaba Cloud 著作权声明。
 https://modelscope.cn/models/Qwen/Qwen3.5-2B/resolve/master/LICENSE
+2026-11-28 核实：0.6.17-alpha 新增内部公共程序集 StudentReminder.LocalDb.Common，仅复用已锁定的 Microsoft.Data.Sqlite 10.0.14，未引入新的外部 NuGet 第三方组件。
+2026-12-04 核实：0.6.18-alpha 仅修改 AI 时间证据校验与审核提示，未新增或升级任何外部 NuGet 第三方组件。

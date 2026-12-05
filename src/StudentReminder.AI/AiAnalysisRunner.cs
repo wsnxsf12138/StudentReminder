@@ -69,15 +69,22 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
                 ct.ThrowIfCancellationRequested();
                 var work = await store.ReadAutomaticAsync(scopeIds, since, time.GetUtcNow(), ct).ConfigureAwait(false);
                 DateTimeOffset? next = null;
+                var dailyLimit = false;
                 foreach (var item in work)
                 {
                     var outcome = await ProcessAsync(AiPreview.Create(item), profile, key, since, zone, progress, ct,
                         localModelPath).ConfigureAwait(false);
-                    if (outcome.DailyLimit || outcome.Throttled)
+                    if (outcome.DailyLimit || outcome.Throttled || outcome.TransientStop)
                     {
                         next = outcome.AvailableAt;
+                        dailyLimit = outcome.DailyLimit;
                         break;
                     }
+                }
+                if (dailyLimit && next is { } resetAt)
+                {
+                    await WaitUntilAsync(resetAt, ct).ConfigureAwait(false);
+                    continue;
                 }
                 var poll = time.GetUtcNow().AddSeconds(next is null ? 3 : 60);
                 if (next is { } wake)
@@ -100,8 +107,16 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
         {
             ct.ThrowIfCancellationRequested();
             var now = time.GetUtcNow();
+            if (serviceWait is { DailyLimit: true } limitWait && limitWait.At > now)
+            {
+                progress?.Report(new($"已达到今天的 {AiLimits.DailyRequests} 次提取上限。", AiAnalysisStage.Waiting, limitWait.At));
+                await WaitUntilAsync(limitWait.At, ct).ConfigureAwait(false);
+                serviceWait = null;
+                continue;
+            }
             if (serviceWait is null || serviceWait.Value.At <= now)
             {
+                serviceWait = null;
                 var ready = ReadyBatch(queued, settings, now);
                 if (ready.Length != 0)
                 {
@@ -257,7 +272,11 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
         var item = await store.ReadAuthorizedAsync(preview.Work.Scope, preview.Work.Message.Id, since, ct).ConfigureAwait(false);
         if (item is null || item.Status is "empty" or "extracted") return default;
         var prepared = AnalysisText.Prepare(item.Message.Text);
-        if (!string.Equals(prepared, preview.OutboundText, StringComparison.Ordinal)) return default;
+        if (!string.Equals(prepared, preview.OutboundText, StringComparison.Ordinal))
+        {
+            if (joint is null && !since.HasValue) Report("消息已变化，请刷新后再分析。");
+            return default;
+        }
         AiInput input = new(prepared, item.Message.Message.SentAt, zone);
         IReadOnlyList<AiWorkItem>? context = null;
         if (joint is not null)
@@ -323,7 +342,7 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
                 if (total.HasValue) processed++;
                 Report(failure + " 已用完本轮重试。");
             }
-            return new(retryAt, false, false);
+            return new(retryAt, false, false, error.Code is "network" or "server" or "timeout");
         }
     }
 
@@ -336,7 +355,18 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
         if (protectedSignal && nearby.Count == 0)
             return new(item, AnalysisContext.Create(item, [], zone), []);
 
-        var decision = await ReadLocalDecisionAsync(modelPath, item, nearby, progress, ct).ConfigureAwait(false);
+        LocalTriageDecision decision;
+        try
+        {
+            decision = await ReadLocalDecisionAsync(modelPath, item, nearby, progress, ct).ConfigureAwait(false);
+        }
+        catch (AiFailureException error) when (error.Code == "local_timeout")
+        {
+            // Keep automatic queue alive when local CPU triage times out; pass anchor safely to cloud.
+            progress?.Report(new("本地初筛超时，已直接提交当前消息到云端队列。"));
+            return new(item, AnalysisContext.Create(item, [], zone), []);
+        }
+
         if (!decision.Relevant && !protectedSignal)
         {
             await store.MarkFilteredAsync(item.Message.Id, ct, "local_filtered").ConfigureAwait(false);
@@ -348,7 +378,7 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
         {
             var sender = item.Message.Message.SenderId;
             var fallback = nearby.FirstOrDefault(row => sender != "unknown" && row.Message.Message.SenderId == sender &&
-                AnalysisText.HasProtectedSignal(row.Message.Text));
+                AnalysisText.HasProtectedSignal(AnalysisText.Prepare(row.Message.Text)));
             if (fallback is not null) related.Add(fallback);
         }
         return new(item, AnalysisContext.Create(item, related, zone), related);
@@ -364,7 +394,7 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
         IReadOnlyList<AiWorkItem> nearby, IProgress<AiAnalysisProgress>? progress, CancellationToken ct)
     {
         if (localTriage is null) throw new AiFailureException("local", false);
-        var identity = SourceKeys.Hash(nearby.Prepend(item).SelectMany(row => new[] { row.Message.Id, row.Message.Text }).ToArray());
+        var identity = SourceKeys.Hash(nearby.Prepend(item).SelectMany(row => new[] { row.Message.Id, row.Message.Text }).Prepend(path).ToArray());
         if (lastDecision is { } cached && cached.Key == identity) return cached.Decision;
         progress?.Report(new("正在本机筛选消息并查找关联前文…", AiAnalysisStage.LocalScreening));
         var result = await localTriage.EvaluateAsync(path, item, nearby, ct).ConfigureAwait(false);
@@ -391,6 +421,6 @@ public sealed class AiAnalysisRunner(IAiAnalysisStore store, IAiProvider provide
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested) { }
     }
 
-    private readonly record struct ProcessOutcome(DateTimeOffset? AvailableAt, bool DailyLimit, bool Throttled);
+    private readonly record struct ProcessOutcome(DateTimeOffset? AvailableAt, bool DailyLimit, bool Throttled, bool TransientStop = false);
     private sealed record QueuedJob(AiBatchJob Job, DateTimeOffset QueuedAt);
 }

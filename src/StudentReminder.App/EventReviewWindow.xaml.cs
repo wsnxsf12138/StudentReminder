@@ -244,10 +244,11 @@ public partial class EventReviewWindow : Window
     {
         var (start, startDate) = ReadTime(StartBox.Text);
         var (deadline, deadlineDate) = ReadTime(DeadlineBox.Text);
+        var location = LocationBox.Text.Trim();
         return original with
         {
-            Title = TitleBox.Text, Category = (CategoryBox.SelectedItem as CategoryChoice)?.Value ?? "",
-            Action = ActionBox.Text, Location = string.IsNullOrWhiteSpace(LocationBox.Text) ? null : LocationBox.Text,
+            Title = TitleBox.Text.Trim(), Category = (CategoryBox.SelectedItem as CategoryChoice)?.Value ?? "",
+            Action = ActionBox.Text.Trim(), Location = location.Length == 0 ? null : location,
             StartsAt = start, DeadlineAt = deadline, StartsOn = startDate, DeadlineOn = deadlineDate
         };
     }

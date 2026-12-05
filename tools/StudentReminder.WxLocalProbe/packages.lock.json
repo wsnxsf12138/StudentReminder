@@ -57,10 +57,17 @@
         "resolved": "0.8.5",
         "contentHash": "TR4j17WeVSEb3ncgL2NqlXEqcy04I+Kk9CaebNDplUeL8XOgjkZ7fP4Wg4grBdPLIqsV86p2QaXTkZoRMVOsew=="
       },
+      "studentreminder.localdb.common": {
+        "type": "Project",
+        "dependencies": {
+          "Microsoft.Data.Sqlite": "[10.0.14, )"
+        }
+      },
       "studentreminder.wxlocal": {
         "type": "Project",
         "dependencies": {
           "Microsoft.Data.Sqlite": "[10.0.14, )",
+          "StudentReminder.LocalDb.Common": "[0.6.16-alpha, )",
           "System.Text.Encoding.CodePages": "[11.0.0, )",
           "ZstdSharp.Port": "[0.8.5, )"
         }

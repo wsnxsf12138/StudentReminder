@@ -54,6 +54,7 @@ public sealed partial class WxMessageReader : IDisposable
     private readonly string _wxid;
     private readonly List<SqliteConnection> _msgDbs = [];
     private readonly List<SqliteConnection> _mediaDbs = [];
+    private readonly List<SqliteConnection> _allConns = [];
     private readonly Dictionary<string, SqliteConnection> _conns = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<SqliteConnection, HashSet<string>> _tables = [];
     private readonly Dictionary<string, Dictionary<string, object?>> _contacts = new(StringComparer.Ordinal);
@@ -90,15 +91,21 @@ public sealed partial class WxMessageReader : IDisposable
 
     private void RegisterDb(string path, List<SqliteConnection>? bucket)
     {
+        SqliteConnection? connection = null;
         try
         {
-            var connection = new SqliteConnection($"Data Source={path};Mode=ReadOnly;Pooling=False");
+            connection = new SqliteConnection($"Data Source={path};Mode=ReadOnly;Pooling=False");
             connection.Open();
-            _conns[NormalizeDbName(Path.GetFileName(path))] = connection;
+            var key = NormalizeDbName(Path.GetFileName(path));
+            _allConns.Add(connection);
+            _conns[key] = connection;
             _tables[connection] = [.. ListTables(connection)];
             bucket?.Add(connection);
         }
-        catch (SqliteException) { }
+        catch (SqliteException)
+        {
+            connection?.Dispose();
+        }
     }
 
     private static string ConnectionString(SqliteConnection connection) => connection.DataSource;
@@ -153,7 +160,11 @@ public sealed partial class WxMessageReader : IDisposable
     private static string? StringOf(Dictionary<string, object?> map, params string[] names)
     {
         foreach (var name in names)
-            if (map.TryGetValue(name, out var value) && value is string text && text.Length > 0) return text;
+        {
+            if (!map.TryGetValue(name, out var value) || value is null) continue;
+            var text = value is string s ? s : Convert.ToString(value, CultureInfo.InvariantCulture);
+            if (!string.IsNullOrEmpty(text)) return text;
+        }
         return null;
     }
 
@@ -178,15 +189,22 @@ public sealed partial class WxMessageReader : IDisposable
             {
                 command.CommandText = "select id,username from chat_room";
                 using var reader = command.ExecuteReader();
-                while (reader.Read()) roomIds[reader.GetString(0)] = reader.GetString(1);
+                while (reader.Read())
+                {
+                    var roomId = reader.IsDBNull(0) ? "" : Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture) ?? "";
+                    var roomUsername = reader.IsDBNull(1) ? "" : Convert.ToString(reader.GetValue(1), CultureInfo.InvariantCulture) ?? "";
+                    if (roomId.Length > 0 && roomUsername.Length > 0) roomIds[roomId] = roomUsername;
+                }
             }
             using var memberCommand = connection.CreateCommand();
             memberCommand.CommandText = "select room_id,member_id from chatroom_member";
             using var memberReader = memberCommand.ExecuteReader();
             while (memberReader.Read())
             {
-                if (!roomIds.TryGetValue(memberReader.GetString(0), out var room)) continue;
-                if (_contacts.TryGetValue("#id:" + memberReader.GetString(1), out var member)
+                var roomKey = memberReader.IsDBNull(0) ? "" : Convert.ToString(memberReader.GetValue(0), CultureInfo.InvariantCulture) ?? "";
+                var memberId = memberReader.IsDBNull(1) ? "" : Convert.ToString(memberReader.GetValue(1), CultureInfo.InvariantCulture) ?? "";
+                if (roomKey.Length == 0 || memberId.Length == 0 || !roomIds.TryGetValue(roomKey, out var room)) continue;
+                if (_contacts.TryGetValue("#id:" + memberId, out var member)
                     && member.TryGetValue("username", out var username) && username is string memberName)
                 {
                     if (!_roomMembers.TryGetValue(room, out var list)) _roomMembers[room] = list = [];
@@ -315,9 +333,11 @@ public sealed partial class WxMessageReader : IDisposable
             catch (SqliteException) { }
             shard++;
         }
-        messages.Sort((left, right) => (left.CreateTime, left.Shard, left.LocalId).CompareTo((right.CreateTime, right.Shard, right.LocalId)));
+        messages.Sort((left, right) => (left.SortSeq, left.LocalId, left.Shard).CompareTo((right.SortSeq, right.LocalId, right.Shard)));
         return messages;
     }
+
+    public string GetSessionDisplay(string username) => SessionDisplay(username);
 
     /// <summary>Shared column projection used by the message readers.</summary>
     private static string MessageSelect(HashSet<string> columns)
@@ -435,7 +455,7 @@ public sealed partial class WxMessageReader : IDisposable
     {
         if (rawType is <= 0xFFFF and >= 0) return (int)rawType;
         var low = rawType & 0xFFFFFFFF;
-        if (low is >= 1 and <= 99 or 10000 or 10002) return (int)low;
+        if (low is >= 1 and <= 99 or 10000 or 10002 or 11000 or 11001 or 11002) return (int)low;
         return (int)(low & 0xFF);
     }
 
@@ -493,10 +513,23 @@ public sealed partial class WxMessageReader : IDisposable
         if (blob is null) return "";
         var text = Encoding.UTF8.GetString(blob);
         var start = text.IndexOf('<');
-        if (start is > 0 and <= 24 && start < text.Length) text = text[start..];
+        if (start is > 0 and <= 24 && start < text.Length &&
+            (text[start..].StartsWith("<msg", StringComparison.OrdinalIgnoreCase) ||
+             text[start..].StartsWith("<?xml", StringComparison.OrdinalIgnoreCase)) &&
+            ContainsBinaryHeaderControl(text.AsSpan(0, start)))
+        {
+            text = text[start..];
+        }
         var end = text.IndexOf("\u0001\u0000", StringComparison.Ordinal);
         if (end > 0) text = text[..end];
         return text;
+    }
+
+    private static bool ContainsBinaryHeaderControl(ReadOnlySpan<char> prefix)
+    {
+        foreach (var ch in prefix)
+            if (char.IsControl(ch) && ch is not ('\r' or '\n' or '\t')) return true;
+        return false;
     }
 
     private static (string Kind, string Text) Describe(int type, string content) => type switch
@@ -515,11 +548,12 @@ public sealed partial class WxMessageReader : IDisposable
 
     public void Dispose()
     {
-        foreach (var connection in _conns.Values)
+        foreach (var connection in _allConns)
         {
             try { connection.Dispose(); }
             catch (SqliteException) { }
         }
+        _allConns.Clear();
         _conns.Clear();
         _tables.Clear();
         _msgDbs.Clear();

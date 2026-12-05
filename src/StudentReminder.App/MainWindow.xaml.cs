@@ -54,7 +54,11 @@ public partial class MainWindow : Window
         InitializeComponent();
         Closing += MainWindow_Closing;
         CalendarView.OpenEvent += id => ShowReview(id, isCandidate: false);
-        Activated += async (_, _) => await RefreshCalendarAsync();
+        Activated += async (_, _) =>
+        {
+            try { await RefreshCalendarAsync(); }
+            catch (Exception error) { log.Write(Operation.Failure, errorType: error.GetType().Name); }
+        };
         StateChanged += (_, _) =>
         {
             if (WindowState == WindowState.Minimized && desktop is not null) HideToTray();
@@ -226,6 +230,7 @@ public partial class MainWindow : Window
         if (sourcesWindow?.IsLoaded == true) { ShowWindow(sourcesWindow); return; }
         sourcesWindow = new SourcesWindow(repository, adapterFactory, coordinator,
             ChangeAnalysisScopeAsync, RunCaptureAsync) { Owner = this };
+        sourcesWindow.Closed += (_, _) => sourcesWindow = null;
         sourcesWindow.Show();
     }
 
@@ -234,6 +239,7 @@ public partial class MainWindow : Window
         if (closing || pauseOperation is { IsCompleted: false }) return;
         if (moectWindow?.IsLoaded == true) { ShowWindow(moectWindow); return; }
         moectWindow = new MoectWatchWindow(repository, ChangeAnalysisScopeAsync) { Owner = this };
+        moectWindow.Closed += (_, _) => moectWindow = null;
         moectWindow.Show();
     }
 
@@ -244,6 +250,7 @@ public partial class MainWindow : Window
         if (closing || pauseOperation is { IsCompleted: false }) return;
         if (aiWindow?.IsLoaded == true) { ShowWindow(aiWindow); return; }
         aiWindow = new AiAnalysisWindow(repository, sourceTokens) { Owner = this };
+        aiWindow.Closed += (_, _) => aiWindow = null;
         aiWindow.Show();
     }
 
@@ -252,14 +259,24 @@ public partial class MainWindow : Window
     private async void ShowReview(string? id, bool isCandidate)
     {
         if (closing) return;
-        if (reviewWindow?.IsLoaded != true)
+        try
         {
-            reviewWindow = new EventReviewWindow(repository) { Owner = this };
-            reviewWindow.EventsChanged += async () => await RefreshCalendarAsync();
+            if (reviewWindow?.IsLoaded != true)
+            {
+                reviewWindow = new EventReviewWindow(repository) { Owner = this };
+                reviewWindow.EventsChanged += async () => await RefreshCalendarAsync();
+                reviewWindow.Closed += (_, _) => reviewWindow = null;
+            }
+            var window = reviewWindow;
+            ShowWindow(window);
+            if (id is not null) await window.NavigateAsync(id, isCandidate);
         }
-        var window = reviewWindow;
-        ShowWindow(window);
-        if (id is not null) await window.NavigateAsync(id, isCandidate);
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            log.Write(Operation.Failure, errorType: error.GetType().Name);
+            StatusLabel.Text = "无法打开事项确认窗口，请重试。";
+        }
     }
 
     private void Today_Click(object sender, RoutedEventArgs e) => ShowToday();
@@ -271,34 +288,54 @@ public partial class MainWindow : Window
     private async void OpenToday(bool showMissed = false)
     {
         if (closing || !initialized || pauseOperation is { IsCompleted: false }) return;
-        if (!IsVisible)
+        try
         {
-            WindowState = WindowState.Normal;
-            Show();
+            if (!IsVisible)
+            {
+                WindowState = WindowState.Normal;
+                Show();
+            }
+            if (todayWindow?.IsLoaded != true)
+            {
+                todayWindow = new TodayWindow(repository, sourceTokens, ShowReview,
+                    () => desktop?.ReminderVersion ?? 0, version => desktop?.ViewReminders(version)) { Owner = this };
+                todayWindow.Closed += (_, _) => todayWindow = null;
+            }
+            if (showMissed) todayWindow.SelectMissedReminders();
+            ShowWindow(todayWindow);
+            await todayWindow.RefreshForOpenAsync();
         }
-        if (todayWindow?.IsLoaded != true)
-            todayWindow = new TodayWindow(repository, sourceTokens, ShowReview,
-                () => desktop?.ReminderVersion ?? 0, version => desktop?.ViewReminders(version)) { Owner = this };
-        if (showMissed) todayWindow.SelectMissedReminders();
-        ShowWindow(todayWindow);
-        await todayWindow.RefreshForOpenAsync();
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            log.Write(Operation.Failure, errorType: error.GetType().Name);
+            StatusLabel.Text = "无法打开今日摘要窗口，请重试。";
+        }
     }
 
     private async void RefreshToday()
     {
-        CalendarView.RefreshLocalTime();
-        if (todayWindow is { IsVisible: true } window) await window.RefreshCachedAsync();
+        try
+        {
+            CalendarView.RefreshLocalTime();
+            if (todayWindow is { IsVisible: true } window) await window.RefreshCachedAsync();
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception error) { log.Write(Operation.Failure, errorType: error.GetType().Name); }
     }
 
     private void Settings_Click(object sender, RoutedEventArgs e)
     {
         if (closing) return;
         if (settingsWindow?.IsLoaded != true)
+        {
             settingsWindow = new ReminderSettingsWindow(repository, preferences, defaultDataDirectory, saved =>
             {
                 preferences = saved;
                 desktop?.RequestCheck();
             }, ShowSources, ShowAi, cache, ClearDirectReadCacheAsync) { Owner = this };
+            settingsWindow.Closed += (_, _) => settingsWindow = null;
+        }
         ShowWindow(settingsWindow);
     }
 
@@ -328,7 +365,7 @@ public partial class MainWindow : Window
         finally
         {
             if (analysis?.IsLoaded == true) analysis.SourceChangeFinished();
-            AiButton.IsEnabled = true;
+            AiButton.IsEnabled = !closing;
             sourceChanges.Release();
         }
     }

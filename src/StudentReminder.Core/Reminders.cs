@@ -21,13 +21,15 @@ public sealed record PlannedReminder(string Rule, DateTimeOffset FireAt);
 public sealed record ReminderRecord(string Id, string EventId, string Title, string Rule,
     DateTimeOffset FireAt, string Status, string? Error);
 
-public sealed record ReminderBatch(IReadOnlyList<ReminderRecord> Due, int NewlyMissed);
+public sealed record ReminderBatch(IReadOnlyList<ReminderRecord> Due, int NewlyMissed,
+    IReadOnlyList<string>? MissedIds = null);
 
 public interface IReminderStore
 {
     Task<ReminderBatch> ClaimRemindersAsync(DateTimeOffset now, DateTimeOffset missedBefore, bool recoverClaims, CancellationToken ct);
     Task<IReadOnlyList<ReminderRecord>> ReadClaimedRemindersAsync(CancellationToken ct);
-    Task FinishRemindersAsync(IReadOnlyList<ReminderRecord> reminders, bool submitted, CancellationToken ct);
+    Task FinishRemindersAsync(IReadOnlyList<ReminderRecord> reminders, bool submitted, CancellationToken ct,
+        IReadOnlyList<string>? missedIds = null);
 }
 
 public static class ReminderRules

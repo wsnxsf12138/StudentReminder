@@ -1,30 +1,40 @@
-using System.Runtime.CompilerServices;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
-using System.Threading.Channels;
 using StudentReminder.Core;
 using StudentReminder.Ingestion;
+using StudentReminder.LocalDb.Common;
 
 namespace StudentReminder.QqLocal.Adapter;
 
-/// <summary>
-/// In-process QQ NT source adapter. Reads the decrypted shadow databases directly via
-/// the QqLocal module; before each read it applies the live WAL delta, so newly arrived
-/// messages surface in near real time without an external process. Real-time wake-ups are
-/// driven by a <see cref="FileSystemWatcher"/> on the -wal files surfaced through
-/// <see cref="SubscribeAsync"/>, while the coordinator's polling loop acts as a safety net.
-/// </summary>
 public sealed class QqLocalSourceAdapter : IDataSourceAdapter
 {
     private readonly SourceDefinition source;
     private readonly QqLocalSyncSession? session;
+    private readonly bool accountMismatch;
 
     public QqLocalSourceAdapter(SourceDefinition source, DirectReadCache? cache = null)
     {
         source.Validate();
         this.source = source;
-        if (QqPaths.FindAccount() is { } account)
-            session = new QqLocalSyncSession(account, source.LookbackDays, cache);
+        var accounts = QqPaths.ListAccounts();
+        if (accounts.Count == 0) return;
+
+        QqAccount? selected = null;
+        if (source.ProviderAccount is { } binding)
+        {
+            selected = accounts.FirstOrDefault(account => ProviderAccount(account) == binding);
+            if (selected is null)
+            {
+                accountMismatch = true;
+                return;
+            }
+        }
+        else
+        {
+            selected = accounts[0];
+        }
+        session = new QqLocalSyncSession(selected, source.LookbackDays, cache);
     }
 
     public string AdapterId => "qqlocal";
@@ -51,10 +61,10 @@ public sealed class QqLocalSourceAdapter : IDataSourceAdapter
     {
         return await Task.Run(() =>
         {
-            var session = RequireSession();
-            session.EnsureRefreshed();
-            using var reader = session.OpenReader();
-            return (IReadOnlyList<SourceConversation>)reader.ListConversations()
+            var currentSession = RequireSession();
+            currentSession.EnsureRefreshed();
+            using var handle = currentSession.OpenReader();
+            return (IReadOnlyList<SourceConversation>)handle.Reader.ListConversations()
                 .Select(conversation => new SourceConversation(conversation.Id, conversation.Name, conversation.Type))
                 .ToArray();
         }, cancellationToken);
@@ -65,8 +75,8 @@ public sealed class QqLocalSourceAdapter : IDataSourceAdapter
     {
         return await Task.Run(() =>
         {
-            var session = RequireSession();
-            session.EnsureRefreshed();
+            var currentSession = RequireSession();
+            currentSession.EnsureRefreshed();
             QqCursor? position = null;
             if (cursor is not null)
             {
@@ -76,7 +86,8 @@ public sealed class QqLocalSourceAdapter : IDataSourceAdapter
                     throw new SourceFailureException("protocol_error");
             }
 
-            using var reader = session.OpenReader();
+            using var handle = currentSession.OpenReader();
+            var reader = handle.Reader;
             var now = DateTimeOffset.UtcNow;
             var group = reader.IsGroup(conversationId)
                 ?? throw new SourceFailureException("protocol_error");
@@ -91,8 +102,8 @@ public sealed class QqLocalSourceAdapter : IDataSourceAdapter
             foreach (var message in rows)
             {
                 processed++;
-                if (message.Kind != "text" || string.IsNullOrWhiteSpace(message.Text)) continue;
                 last = new QqCursor(message.RowId);
+                if (message.Kind != "text" || string.IsNullOrWhiteSpace(message.Text)) continue;
                 messages.Add(QqMessageMapper.Map(message, source.AccountAlias, conversationId, conversationName, group, now));
                 if (messages.Count >= limit) break;
             }
@@ -107,35 +118,8 @@ public sealed class QqLocalSourceAdapter : IDataSourceAdapter
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var account = RequireSession().Account;
-
-        var channel = Channel.CreateBounded<SourceNotification>(new BoundedChannelOptions(4)
-        {
-            SingleReader = true,
-            SingleWriter = false,
-            FullMode = BoundedChannelFullMode.DropOldest,
-        });
-        using var watcher = new FileSystemWatcher(account.NtDbDir)
-        {
-            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size,
-            IncludeSubdirectories = true,
-            Filter = "*-wal",
-        };
-        void OnChanged(object sender, FileSystemEventArgs e) =>
-            channel.Writer.TryWrite(new SourceNotification("message.new", null, null));
-        watcher.Changed += OnChanged;
-        watcher.Created += OnChanged;
-        watcher.EnableRaisingEvents = true;
-        try
-        {
-            await foreach (var notification in channel.Reader.ReadAllAsync(cancellationToken))
-                yield return notification;
-        }
-        finally
-        {
-            watcher.EnableRaisingEvents = false;
-            watcher.Changed -= OnChanged;
-            watcher.Created -= OnChanged;
-        }
+        await foreach (var _ in ResilientWalWatcher.WatchAsync(account.NtDbDir, cancellationToken))
+            yield return new SourceNotification("message.new", null, null);
     }
 
     private static string ProviderAccount(QqAccount account) =>
@@ -143,6 +127,7 @@ public sealed class QqLocalSourceAdapter : IDataSourceAdapter
 
     private QqLocalSyncSession RequireSession()
     {
+        if (accountMismatch) throw new SourceFailureException("account_changed");
         if (session is null) throw new SourceFailureException("database_not_ready");
         if (source.ProviderAccount is { } binding && binding != ProviderAccount(session.Account))
             throw new SourceFailureException("account_changed");

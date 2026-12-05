@@ -1,30 +1,40 @@
-using System.Runtime.CompilerServices;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
-using System.Threading.Channels;
 using StudentReminder.Core;
 using StudentReminder.Ingestion;
+using StudentReminder.LocalDb.Common;
 
 namespace StudentReminder.WxLocal.Adapter;
 
-/// <summary>
-/// In-process WeChat 4.x source adapter. Reads the decrypted shadow databases directly via
-/// the WxLocal module; before each read it applies the live WAL delta, so newly arrived
-/// messages surface in near real time without an external process. Real-time wake-ups are
-/// driven by a <see cref="FileSystemWatcher"/> on the -wal files surfaced through
-/// <see cref="SubscribeAsync"/>, while the coordinator's polling loop acts as a safety net.
-/// </summary>
 public sealed class WxLocalSourceAdapter : IDataSourceAdapter
 {
     private readonly SourceDefinition source;
     private readonly WxLocalSyncSession? session;
+    private readonly bool accountMismatch;
 
     public WxLocalSourceAdapter(SourceDefinition source, DirectReadCache? cache = null)
     {
         source.Validate();
         this.source = source;
-        if (WxPaths.FindAccount() is { } account)
-            session = new WxLocalSyncSession(account, source.LookbackDays, cache);
+        var accounts = WxPaths.ListAccountDirs();
+        if (accounts.Count == 0) return;
+
+        WxAccount? selected = null;
+        if (source.ProviderAccount is { } binding)
+        {
+            selected = accounts.FirstOrDefault(account => ProviderAccount(account) == binding);
+            if (selected is null)
+            {
+                accountMismatch = true;
+                return;
+            }
+        }
+        else
+        {
+            selected = accounts[0];
+        }
+        session = new WxLocalSyncSession(selected, source.LookbackDays, cache);
     }
 
     public string AdapterId => "wxlocal";
@@ -51,10 +61,10 @@ public sealed class WxLocalSourceAdapter : IDataSourceAdapter
     {
         return await Task.Run(() =>
         {
-            var session = RequireSession();
-            session.EnsureRefreshed();
-            using var reader = session.OpenReader();
-            return (IReadOnlyList<SourceConversation>)reader.ListSessions()
+            var currentSession = RequireSession();
+            currentSession.EnsureRefreshed();
+            using var handle = currentSession.OpenReader();
+            return (IReadOnlyList<SourceConversation>)handle.Reader.ListSessions()
                 .Select(s => new SourceConversation(s.Username, s.Display, s.IsGroup ? "group" : "private"))
                 .ToArray();
         }, cancellationToken);
@@ -65,8 +75,8 @@ public sealed class WxLocalSourceAdapter : IDataSourceAdapter
     {
         return await Task.Run(() =>
         {
-            var session = RequireSession();
-            session.EnsureRefreshed();
+            var currentSession = RequireSession();
+            currentSession.EnsureRefreshed();
             WxCursor? position = null;
             if (cursor is not null)
             {
@@ -76,21 +86,23 @@ public sealed class WxLocalSourceAdapter : IDataSourceAdapter
                     throw new SourceFailureException("protocol_error");
             }
 
-            using var reader = session.OpenReader();
+            using var handle = currentSession.OpenReader();
+            var reader = handle.Reader;
             var now = DateTimeOffset.UtcNow;
             IReadOnlyList<WxMessage> rows = position is null
                 ? reader.ReadMessages(conversationId, now.AddDays(-source.LookbackDays).ToUnixTimeSeconds())
                 : reader.ReadMessagesAfter(conversationId, position.SortSeq, position.LocalId);
 
+            var conversationName = reader.GetSessionDisplay(conversationId);
             var messages = new List<NormalizedMessage>();
             var last = position;
             var processed = 0;
             foreach (var message in rows)
             {
                 processed++;
-                if (message.Kind != "text" || string.IsNullOrWhiteSpace(message.Text)) continue;
                 last = new WxCursor(message.SortSeq, message.LocalId);
-                messages.Add(WxMessageMapper.Map(message, source.AccountAlias, conversationId, now));
+                if (message.Kind != "text" || string.IsNullOrWhiteSpace(message.Text)) continue;
+                messages.Add(WxMessageMapper.Map(message, source.AccountAlias, conversationId, now, conversationName));
                 if (messages.Count >= limit) break;
             }
 
@@ -104,35 +116,8 @@ public sealed class WxLocalSourceAdapter : IDataSourceAdapter
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var account = RequireSession().Account;
-
-        var channel = Channel.CreateBounded<SourceNotification>(new BoundedChannelOptions(4)
-        {
-            SingleReader = true,
-            SingleWriter = false,
-            FullMode = BoundedChannelFullMode.DropOldest,
-        });
-        using var watcher = new FileSystemWatcher(account.DbStorage)
-        {
-            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size,
-            IncludeSubdirectories = true,
-            Filter = "*-wal",
-        };
-        void OnChanged(object sender, FileSystemEventArgs e) =>
-            channel.Writer.TryWrite(new SourceNotification("message.new", null, null));
-        watcher.Changed += OnChanged;
-        watcher.Created += OnChanged;
-        watcher.EnableRaisingEvents = true;
-        try
-        {
-            await foreach (var notification in channel.Reader.ReadAllAsync(cancellationToken))
-                yield return notification;
-        }
-        finally
-        {
-            watcher.EnableRaisingEvents = false;
-            watcher.Changed -= OnChanged;
-            watcher.Created -= OnChanged;
-        }
+        await foreach (var _ in ResilientWalWatcher.WatchAsync(account.DbStorage, cancellationToken))
+            yield return new SourceNotification("message.new", null, null);
     }
 
     private static string ProviderAccount(WxAccount account) =>
@@ -140,6 +125,7 @@ public sealed class WxLocalSourceAdapter : IDataSourceAdapter
 
     private WxLocalSyncSession RequireSession()
     {
+        if (accountMismatch) throw new SourceFailureException("account_changed");
         if (session is null) throw new SourceFailureException("database_not_ready");
         if (source.ProviderAccount is { } binding && binding != ProviderAccount(session.Account))
             throw new SourceFailureException("account_changed");

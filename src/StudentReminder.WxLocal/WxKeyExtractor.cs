@@ -3,18 +3,12 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
+using StudentReminder.LocalDb.Common;
 
 namespace StudentReminder.WxLocal;
 
 public sealed record WxKeyResult(IReadOnlyDictionary<string, string> Keys, string Report);
 
-/// <summary>
-/// Extracts SQLCipher database keys from a running Weixin.exe process.
-/// Main path (4.1.11+): locate the WCDB Config.Cipher object in memory, read its
-/// XOR-masked key blob, recover x'&lt;key&gt;&lt;salt&gt;' literals and verify them
-/// against page 1 HMAC of every database. Fallbacks: 4.0.x plaintext literals,
-/// then expensive per-database passphrase derivation.
-/// </summary>
 public sealed partial class WxKeyExtractor
 {
     private sealed record DbItem(string Rel, string Path, string SaltHex, byte[] Page1);
@@ -27,24 +21,23 @@ public sealed partial class WxKeyExtractor
     private readonly string _dbStorage;
     private readonly List<DbItem> _dbFiles = [];
     private readonly Dictionary<string, List<DbItem>> _saltIndex = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string> _keys = new(StringComparer.Ordinal); // salt hex -> key hex
+    private readonly Dictionary<string, string> _keys = new(StringComparer.Ordinal);
     private readonly List<string> _log = [];
     private int _passphraseAttempts;
 
     public WxKeyExtractor(string dbStorage)
     {
-        if (!Directory.Exists(dbStorage))
-            throw new ArgumentException($"db_storage 目录不存在：{dbStorage}");
+        if (!SafePathGuard.IsSafeLocalDirectory(dbStorage))
+            throw new ArgumentException($"db_storage 目录无效或不存在：{dbStorage}");
         _dbStorage = dbStorage;
     }
 
     public IReadOnlyDictionary<string, string> Keys => _keys;
     public string Log => string.Join(Environment.NewLine, _log);
 
-    /// <summary>Collect every encrypted database under db_storage with its salt and first page.</summary>
     public int Collect()
     {
-        foreach (var path in Directory.EnumerateFiles(_dbStorage, "*.db", SearchOption.AllDirectories))
+        foreach (var path in SafePathGuard.EnumerateSafeFiles(_dbStorage, "*.db"))
         {
             try
             {
@@ -68,10 +61,15 @@ public sealed partial class WxKeyExtractor
     private int TryKey(string keyHex, string? saltHint, bool allowPassphrase = false)
     {
         List<string> targets;
-        if (saltHint is not null && _saltIndex.ContainsKey(saltHint) && !_keys.ContainsKey(saltHint))
+        if (saltHint is not null && _saltIndex.ContainsKey(saltHint))
+        {
+            if (_keys.ContainsKey(saltHint)) return 0;
             targets = [saltHint];
+        }
         else
+        {
             targets = [.. _saltIndex.Keys.Where(salt => !_keys.ContainsKey(salt))];
+        }
         byte[] key;
         try { key = Convert.FromHexString(keyHex); }
         catch (FormatException) { return 0; }
@@ -100,10 +98,9 @@ public sealed partial class WxKeyExtractor
         return hits;
     }
 
-    /// <summary>Scan one process through the Config.Cipher object layout.</summary>
     public int ScanProcess(int pid)
     {
-        using var memory = WxProcessMemory.Open(pid);
+        using var memory = SafeProcessMemory.Open(pid, "weixin.exe");
         if (memory is null)
         {
             _log.Add($"OpenProcess 失败（PID={pid}），请尝试以管理员身份运行");
@@ -121,10 +118,9 @@ public sealed partial class WxKeyExtractor
         return ChaseCipherObjects(memory, patterns, needleAddresses, allowPassphrase: false);
     }
 
-    /// <summary>Fallback for 4.0.x: scan memory for plaintext x'key+salt' literals.</summary>
     public int ScanLegacy(int pid)
     {
-        using var memory = WxProcessMemory.Open(pid);
+        using var memory = SafeProcessMemory.Open(pid, "weixin.exe");
         if (memory is null) return 0;
         var hits = 0;
         foreach (var (_, data) in memory.ReadChunks(overlap: 200))
@@ -140,10 +136,9 @@ public sealed partial class WxKeyExtractor
         return hits;
     }
 
-    /// <summary>Fallback for 4.1+ builds that only keep a passphrase in memory (slow PBKDF2 per database).</summary>
     public int ScanPassphrase(int pid)
     {
-        using var memory = WxProcessMemory.Open(pid);
+        using var memory = SafeProcessMemory.Open(pid, "weixin.exe");
         if (memory is null) return 0;
         var needleAddresses = FindNeedleAddresses(memory);
         if (needleAddresses.Count == 0) return 0;
@@ -157,11 +152,9 @@ public sealed partial class WxKeyExtractor
         return ChaseCipherObjects(memory, patterns, needleAddresses, allowPassphrase: true);
     }
 
-    /// <summary>Run the full extraction pipeline over every Weixin.exe process.</summary>
     public WxKeyResult Extract()
     {
         if (_dbFiles.Count == 0) Collect();
-        WxProcessPrivilege.EnableDebugPrivilege();
         var processes = new List<(int Pid, long WorkingSet)>();
         foreach (var process in Process.GetProcessesByName("weixin"))
         {
@@ -177,6 +170,8 @@ public sealed partial class WxKeyExtractor
         if (processes.Count == 0)
             throw new InvalidOperationException("未检测到微信进程 Weixin.exe，请先启动并登录微信。");
         _log.Add($"检测到 {processes.Count} 个 Weixin.exe 进程");
+
+        using var debugPrivilege = ScopedDebugPrivilege.Acquire();
         foreach (var (pid, _) in processes)
         {
             if (_keys.Count == _saltIndex.Count) break;
@@ -207,7 +202,6 @@ public sealed partial class WxKeyExtractor
         return new(_keys, Log);
     }
 
-    /// <summary>Keys payload: relative db path -> { enc_key, salt }, matching the decryptor input format.</summary>
     public Dictionary<string, Dictionary<string, string>> ResultPayload()
     {
         var payload = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
@@ -221,7 +215,6 @@ public sealed partial class WxKeyExtractor
         return payload;
     }
 
-    /// <summary>XOR-decode a Config.Cipher blob and slide-window (key, salt) candidates out of x'...' literals.</summary>
     public static IReadOnlyList<(string KeyHex, string? SaltHex)> CandidatesFromConfigBlob(byte[] blob)
     {
         if (blob.Length == 0 || blob.Length > WxConstants.ConfigBlobMax) return [];
@@ -254,7 +247,7 @@ public sealed partial class WxKeyExtractor
         return results;
     }
 
-    private HashSet<ulong> FindNeedleAddresses(WxProcessMemory memory)
+    private HashSet<ulong> FindNeedleAddresses(SafeProcessMemory memory)
     {
         var addresses = new HashSet<ulong>();
         foreach (var (baseAddress, data) in memory.ReadChunks(overlap: WxConstants.CipherNeedle.Length - 1))
@@ -262,7 +255,7 @@ public sealed partial class WxKeyExtractor
         return addresses;
     }
 
-    private int ChaseCipherObjects(WxProcessMemory memory, List<byte[]> patterns, HashSet<ulong> needleAddresses,
+    private int ChaseCipherObjects(SafeProcessMemory memory, List<byte[]> patterns, HashSet<ulong> needleAddresses,
         bool allowPassphrase)
     {
         var hits = 0;
@@ -275,7 +268,9 @@ public sealed partial class WxKeyExtractor
                 {
                     if (!allowPassphrase && _keys.Count == _saltIndex.Count) return;
                     if (allowPassphrase && _keys.Count > 0) return;
-                    var node = memory.Read(baseAddress + (ulong)offset - 0x10, 0x50);
+                    var candidateAddr = baseAddress + (ulong)offset;
+                    if (candidateAddr < 0x10) return;
+                    var node = memory.Read(candidateAddr - 0x10, 0x50);
                     if (node is not { Length: >= 0x40 }) return;
                     if (!needleAddresses.Contains(BinaryPrimitives.ReadUInt64LittleEndian(node.AsSpan(0x10)))) return;
                     if (BinaryPrimitives.ReadUInt64LittleEndian(node.AsSpan(0x18)) != (ulong)WxConstants.CipherNeedle.Length) return;

@@ -1,5 +1,19 @@
 # 变更记录
 
+## 0.6.18-alpha — 2026-12-04
+
+- **AI 时间证据原文校验容错**：`EventExtractionJson` 在保留前后边界防截断检查的前提下，允许原文与 AI 引用之间的纯水平排版空白差异（如 `12 月 6 日` 与 `12月6日`），不跨换行且禁止合并相邻数字/字母间的空格（防止 `1 8:00` 误匹配 `18:00`）。
+- **同消息年份安全拼接**：支持 AI 把同条消息别处独立出现的 4 位年份拼到已通过校验的月日前（如 `2026 年… 12 月 6 日`）；若与消息发送时间推算日期一致则直接通过，跨年不一致时保留解析时间并强制标记 `uncertain` 提示人工核对。
+- **可解释的审核提示与提示词优化**：校验未通过时继续保留 `StartText`/`DeadlineText` 为空，并在 `Ambiguities` 附上清洗截断后的 AI 原引用，方便审核页定位原因；单条及上下文系统提示词补充保留原文空格与不随意拼接远距年份的要求。
+
+## 0.6.17-alpha — 2026-11-28
+
+- **内部公共库抽象与直读重构**：提取 `StudentReminder.LocalDb.Common`，统一 WxLocal 与 QqLocal 的路径 containment 校验、DPAPI 作用域加密密钥存储（`ProtectedKeyStore`）、安全进程内存读取（`SafeHandle` 与特权自动撤销）、SQLCipher 解密/WAL 增量同步与读写锁控制；修复 QQ 1024 字节头 WAL 增量偏移，补齐 WAL 帧累加校验和校验，合并单次读取与原子临时文件替换。将 `RoutingSourceAdapterFactory` 迁入 `StudentReminder.Ingestion`，并加固 `NapCatReceiver` 的 Token 可打印 ASCII 校验、超大帧协议关闭与消息字段规范化。
+- **AI 脱敏、时间解析与本地初筛加固**：将 `AnalysisText.cs` 拆分为 `TextRedaction.cs` 和 `EventTimeParser.cs`，扩展邮箱、连字符/空格手机号、裸链接、JWT 与 `mailto:`/`weixin://` 脱敏并收敛正则超时与 ReDoS 边界；修复「中午 1-4 点」「今晚 12 点」「下午 0 点」与跨年/闰日推算；收敛联合分析片段换行拼接、`VerifiedExcerpt` 边界判定、位置空白归一化与多字节截断；`BundledLocalTriage` 增加并发闸门、提示词 token 预算裁剪与 `Unload()` 状态管理；`ChatCompletionAiProvider` 隔离批量逐条格式错误并优化 HTTP 连接生命周期；`DailyDigest` 将仅含截止日期的事项纳入 72 小时范围并排除已删除事项。
+- **存储、同步与直读缓存可靠性**：启用 SQLite WAL 模式与 `busy_timeout=10000`；修正撤回消息覆盖语义、`last_seen_at` 单调推进与过滤后状态转换；优化 `SyncCoordinator` 锁顺序与退出清理，避免 `account_changed` 场景下沿用旧适配器；清理 `DirectReadCache` 只读文件、未完成目录及 `-wal`/`-shm` 安全检查。
+- **桌面应用、安全凭据与构建脚本**：`DpapiSourceTokenStore` 与 `AiCredentialVault` 支持绑定来源标识的 DPAPI 熵（兼容旧版透明升级）及密钥删除入口；`AppLog` 加锁、清洗 `error_type` 并清理 30 天前旧日志；`LoginStartup` 严格比对本实例命令行并拒绝重解析点；加固多处 `async void`、窗体关闭与托盘周期检查；完善服务安装/启动脚本的 HTTPS、下载校验与解压防穿越，CI 增加 `STUDENTREMINDER_TRIAL` 构建验证。
+- **测试扩展**：新增单元测试与集成测试覆盖 WP1–WP4 修复项，保持 SQLite schema v8 与零外部新增 NuGet 依赖。
+
 ## 0.6.16-alpha — 2026-11-20
 
 - AI 分析可组合语义相关但分开出现的日期和时刻，同一条消息的两段证据也能组成时间。支持全角和半角时间标点，保留组成时间的证据供审核。

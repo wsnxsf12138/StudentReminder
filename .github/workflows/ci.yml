@@ -27,6 +27,8 @@ jobs:
         run: dotnet restore StudentReminder.sln --locked-mode
       - name: Build
         run: dotnet build StudentReminder.sln --configuration Release --no-restore
+      - name: Build Trial Variant
+        run: dotnet build src/StudentReminder.App/StudentReminder.App.csproj --configuration Release -p:DefineConstants=STUDENTREMINDER_TRIAL --no-restore
       - name: Test
         run: dotnet test StudentReminder.sln --configuration Release --no-build --logger trx --results-directory TestResults
       - name: Upload test results

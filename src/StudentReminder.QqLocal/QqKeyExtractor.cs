@@ -1,18 +1,12 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
+using StudentReminder.LocalDb.Common;
 
 namespace StudentReminder.QqLocal;
 
 public sealed record QqKeyResult(IReadOnlyDictionary<string, string> Keys, string Report);
 
-/// <summary>
-/// Extracts QQ NT SQLCipher keys from a running QQ.exe process. The per-account key and
-/// salt are laid out in memory as x'&lt;64hex key&gt;&lt;32hex salt&gt;'; because the salt is
-/// already known from each database's page 1, the scanner searches for that salt hex string
-/// and reads the 64 hex chars immediately before it as the key, then validates against the
-/// database page-1 HMAC.
-/// </summary>
 public sealed class QqKeyExtractor
 {
     private sealed record DbItem(string Rel, string Path, string SaltHex, byte[] Page1);
@@ -20,23 +14,22 @@ public sealed class QqKeyExtractor
     private readonly string _ntDbDir;
     private readonly List<DbItem> _dbFiles = [];
     private readonly Dictionary<string, List<DbItem>> _saltIndex = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string> _keys = new(StringComparer.Ordinal); // salt hex -> key hex
+    private readonly Dictionary<string, string> _keys = new(StringComparer.Ordinal);
     private readonly List<string> _log = [];
 
     public QqKeyExtractor(string ntDbDir)
     {
-        if (!Directory.Exists(ntDbDir))
-            throw new ArgumentException($"nt_db 目录不存在：{ntDbDir}");
+        if (!SafePathGuard.IsSafeLocalDirectory(ntDbDir))
+            throw new ArgumentException($"nt_db 目录无效或不存在：{ntDbDir}");
         _ntDbDir = ntDbDir;
     }
 
     public IReadOnlyDictionary<string, string> Keys => _keys;
     public string Log => string.Join(Environment.NewLine, _log);
 
-    /// <summary>Collect every encrypted database with its salt and first SQLCipher page (after the 1024-byte header).</summary>
     public int Collect()
     {
-        foreach (var path in Directory.EnumerateFiles(_ntDbDir, "*.db", SearchOption.AllDirectories))
+        foreach (var path in SafePathGuard.EnumerateSafeFiles(_ntDbDir, "*.db"))
         {
             try
             {
@@ -58,14 +51,18 @@ public sealed class QqKeyExtractor
         return _dbFiles.Count;
     }
 
-    /// <summary>Validate a raw 32-byte key against databases whose salt matches <paramref name="saltHint"/>.</summary>
     public int TryKey(string keyHex, string? saltHint)
     {
         List<string> targets;
-        if (saltHint is not null && _saltIndex.ContainsKey(saltHint) && !_keys.ContainsKey(saltHint))
+        if (saltHint is not null && _saltIndex.ContainsKey(saltHint))
+        {
+            if (_keys.ContainsKey(saltHint)) return 0;
             targets = [saltHint];
+        }
         else
+        {
             targets = [.. _saltIndex.Keys.Where(salt => !_keys.ContainsKey(salt))];
+        }
         byte[] key;
         try { key = Convert.FromHexString(keyHex); }
         catch (FormatException) { return 0; }
@@ -83,9 +80,8 @@ public sealed class QqKeyExtractor
         return hits;
     }
 
-    private const string PreLoginKey = "BD156D6710D54D8782F4"; // fixed key for global (non-account) databases
+    private const string PreLoginKey = "BD156D6710D54D8782F4";
 
-    /// <summary>Derive and validate an ASCII passphrase against every unresolved salt.</summary>
     public int TryPassphrase(string passphrase) => TryPassphrase(Encoding.ASCII.GetBytes(passphrase));
 
     private int TryPassphrase(byte[] bytes)
@@ -105,10 +101,9 @@ public sealed class QqKeyExtractor
         return hits;
     }
 
-    /// <summary>Scan one process for x'&lt;key&gt;&lt;salt&gt;' literals, keyed by each database's known salt.</summary>
     public int ScanProcess(int pid)
     {
-        using var memory = QqProcessMemory.Open(pid);
+        using var memory = SafeProcessMemory.Open(pid, "QQ.exe");
         if (memory is null)
         {
             _log.Add($"OpenProcess 失败（PID={pid}），请尝试以管理员身份运行");
@@ -123,25 +118,31 @@ public sealed class QqKeyExtractor
             if (remaining.Count == 0) break;
             for (var i = 0; i < remaining.Count;)
             {
-                var keyHex = SearchKeyForSalt(data, remaining[i]);
-                if (keyHex is not null)
+                var salt = remaining[i];
+                var resolved = false;
+                foreach (var keyHex in SearchKeysForSalt(data, salt))
                 {
-                    hits += TryKey(keyHex, remaining[i]);
+                    var keyHits = TryKey(keyHex, salt);
+                    if (keyHits > 0)
+                    {
+                        hits += keyHits;
+                        resolved = true;
+                        break;
+                    }
+                }
+                if (resolved || _keys.ContainsKey(salt))
                     remaining.RemoveAt(i);
-                }
                 else
-                {
                     i++;
-                }
             }
         }
         _log.Add($"  扫描 {total / 1048576} MB");
         return hits;
     }
 
-    /// <summary>Find x'&lt;64hex&gt;&lt;salt&gt;' in memory and return the 64-hex key before the salt.</summary>
-    private static string? SearchKeyForSalt(ReadOnlySpan<byte> data, string saltHex)
+    private static List<string> SearchKeysForSalt(ReadOnlySpan<byte> data, string saltHex)
     {
+        var candidates = new List<string>();
         var lower = Encoding.ASCII.GetBytes(saltHex);
         var upper = Encoding.ASCII.GetBytes(saltHex.ToUpperInvariant());
         foreach (var needle in new[] { lower, upper })
@@ -160,24 +161,26 @@ public sealed class QqKeyExtractor
                     for (var j = idx - 64; j < idx; j++)
                         if (!IsHex(data[j])) { allHex = false; break; }
                     if (allHex)
-                        return Encoding.ASCII.GetString(data.Slice(idx - 64, 64)).ToLowerInvariant();
+                    {
+                        var candidate = Encoding.ASCII.GetString(data.Slice(idx - 64, 64)).ToLowerInvariant();
+                        if (!candidates.Contains(candidate, StringComparer.Ordinal))
+                            candidates.Add(candidate);
+                    }
                 }
                 off = idx + 1;
             }
         }
-        return null;
+        return candidates;
     }
 
     private static bool IsHex(byte value) =>
         value is >= (byte)'0' and <= (byte)'9' or >= (byte)'a' and <= (byte)'f' or >= (byte)'A' and <= (byte)'F';
 
-    /// <summary>Run the full extraction pipeline over every QQ.exe process, largest working set first.</summary>
     public QqKeyResult Extract(string? passphrase = null)
     {
         if (_dbFiles.Count == 0) Collect();
         if (_saltIndex.Count == 0)
             throw new InvalidOperationException("未在 nt_db 中发现任何加密数据库。");
-        QqProcessPrivilege.EnableDebugPrivilege();
         var processes = new List<(int Pid, long WorkingSet)>();
         foreach (var process in Process.GetProcessesByName("QQ"))
         {
@@ -193,6 +196,8 @@ public sealed class QqKeyExtractor
         if (processes.Count == 0)
             throw new InvalidOperationException("未检测到 QQ 进程，请先启动并登录 QQ。");
         _log.Add($"检测到 {processes.Count} 个 QQ.exe 进程");
+
+        using var debugPrivilege = ScopedDebugPrivilege.Acquire();
         foreach (var (pid, _) in processes)
         {
             if (_keys.Count == _saltIndex.Count) break;
@@ -215,7 +220,6 @@ public sealed class QqKeyExtractor
         return new(_keys, Log);
     }
 
-    /// <summary>Keys payload: relative db path -> { enc_key, salt }, matching the decryptor input format.</summary>
     public Dictionary<string, Dictionary<string, string>> ResultPayload()
     {
         var payload = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);

@@ -26,9 +26,9 @@ if ((!showText && args.Length != 4) ||
 
 var token = Environment.GetEnvironmentVariable("STUDENTREMINDER_NAPCAT_TOKEN");
 if (string.IsNullOrEmpty(token) && !Console.IsInputRedirected) token = ReadToken();
-if (string.IsNullOrWhiteSpace(token) || token.Any(char.IsWhiteSpace))
+if (string.IsNullOrEmpty(token) || token.Any(c => c is < '\u0021' or > '\u007E'))
 {
-    Console.Error.WriteLine("请输入不含空白的 OneBot Token。");
+    Console.Error.WriteLine("请输入有效的可打印 ASCII OneBot Token（不含空格或控制字符）。");
     return 2;
 }
 
@@ -68,7 +68,10 @@ try
             }
         }
         catch (OperationCanceledException) when (!stop.IsCancellationRequested) { Console.WriteLine("连接超时。"); }
-        catch (WebSocketException) { Console.WriteLine("连接失败或已断开。请检查端口、Token 和 NapCat 状态。"); }
+        catch (Exception ex) when (ex is WebSocketException or HttpRequestException)
+        {
+            Console.WriteLine("连接失败或已断开。请检查端口、Token 和 NapCat 状态。");
+        }
         if (stop.IsCancellationRequested) break;
         Console.WriteLine($"{retrySeconds} 秒后重连。");
         await Task.Delay(TimeSpan.FromSeconds(retrySeconds), stop.Token);

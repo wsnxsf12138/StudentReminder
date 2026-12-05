@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using StudentReminder.LocalDb.Common;
 using StudentReminder.QqLocal;
 
 if (args.Length == 0)
@@ -9,8 +10,8 @@ if (args.Length == 0)
 
         用法：
           info                                  查看 QQ 账号目录与进程环境
-          refresh [--qq ID] [--key PASS] [--cache DIR]  提取密钥并解密全部数据库到缓存目录
-          decrypt-only [--qq ID] [--cache DIR]   用已保存的 keys.json 重新解密（不扫进程）
+          refresh [--qq ID] [--key PASS] [--cache DIR]  提取密钥并解密全部数据库到缓存目录（支持 STUDENTREMINDER_QQ_KEY 环境变量）
+          decrypt-only [--qq ID] [--cache DIR]   用已保存的密钥清单重新解密（不扫进程）
           sessions [--cache DIR]                 列出会话（需先 refresh）
           export <会话ID> [--group] [--cache DIR] [--out FILE] [--days N]
                                                 导出该会话为 JSON
@@ -67,7 +68,9 @@ int RunRefresh()
 {
     var account = RequireAccount();
     Console.WriteLine($"账号：{account.Qq}");
-    var passphrase = options.GetValueOrDefault("--key");
+    var passphrase = Environment.GetEnvironmentVariable("STUDENTREMINDER_QQ_KEY");
+    if (string.IsNullOrEmpty(passphrase))
+        passphrase = options.GetValueOrDefault("--key");
     var stats = QqLocalReader.Refresh(account, cacheDir, passphrase, Console.Out);
     Console.WriteLine($"解密完成：成功 {stats.Ok}，失败 {stats.Failed}，跳过 {stats.Skipped}");
     Console.WriteLine($"缓存目录：{cacheDir}");
@@ -88,7 +91,7 @@ int RunSessions()
     var conversations = reader.ListConversations();
     Console.WriteLine($"共 {conversations.Count} 个会话：");
     foreach (var conversation in conversations.Take(200))
-        Console.WriteLine($"{DateTimeOffset.FromUnixTimeSeconds(conversation.LastTime).ToLocalTime():yyyy-MM-dd HH:mm}" +
+        Console.WriteLine($"{FormatUnixSeconds(conversation.LastTime)}" +
             $"  [{conversation.Type}] {conversation.Name,-20} {conversation.Id}  共 {conversation.Count} 条");
     return 0;
 }
@@ -156,31 +159,31 @@ int RunTail()
         return 2;
     }
     var account = RequireAccount();
-    var keysPath = Path.Combine(cacheDir, "keys.json");
-    if (!File.Exists(keysPath))
-        throw new InvalidOperationException($"找不到 {keysPath}，请先运行 refresh。");
-    var keys = JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, string>>>(File.ReadAllText(keysPath))
-        ?? throw new InvalidOperationException("keys.json 内容无效。");
+    var keys = ProtectedKeyStore.TryRead(cacheDir, "qqlocal:" + account.Qq, account.NtDbDir)
+        ?? throw new InvalidOperationException("找不到已保存的密钥清单，请先运行 refresh。");
 
-    // 增量解密 WAL（游标持久化到 tail-wal.json），复用已提取的密钥，不做整库解密。
     var walCursorPath = Path.Combine(cacheDir, "tail-wal.json");
     var walStates = File.Exists(walCursorPath)
-        ? JsonSerializer.Deserialize<Dictionary<string, QqWalState?>>(File.ReadAllText(walCursorPath))
-            ?? new Dictionary<string, QqWalState?>(StringComparer.OrdinalIgnoreCase)
+        ? new Dictionary<string, QqWalState?>(
+            JsonSerializer.Deserialize<Dictionary<string, QqWalState?>>(File.ReadAllText(walCursorPath))
+            ?? new Dictionary<string, QqWalState?>(),
+            StringComparer.OrdinalIgnoreCase)
         : new Dictionary<string, QqWalState?>(StringComparer.OrdinalIgnoreCase);
     var applied = 0;
+    var needsRefresh = false;
     foreach (var (rel, info) in keys)
     {
         if (!info.TryGetValue("enc_key", out var keyHex)) continue;
-        var src = Path.Combine(account.NtDbDir, rel);
-        var shadow = Path.Combine(cacheDir, rel);
+        var src = SafePathGuard.ResolveContainedPath(account.NtDbDir, rel);
+        var shadow = SafePathGuard.ResolveContainedPath(cacheDir, rel);
         if (!File.Exists(src) || !File.Exists(shadow)) continue;
         var state = walStates.TryGetValue(rel, out var existing) ? existing : null;
-        var result = QqDbDecryptor.ApplyWalDelta(shadow, src + "-wal", Convert.FromHexString(keyHex), state);
+        var result = QqDbDecryptor.ApplyWalDelta(shadow, src + "-wal", Convert.FromHexString(keyHex), state, mainDbPath: src);
         if (result.Status == QqWalDeltaStatus.NeedsFullRefresh)
         {
             walStates[rel] = null;
-            Console.WriteLine($"  [需整库重刷] {rel}（WAL 世代已重置，请重新 refresh）");
+            needsRefresh = true;
+            Console.WriteLine($"  [需整库重刷] {rel}（WAL 世代或主库已变化，请重新 refresh）");
         }
         else if (result.State is not null)
         {
@@ -190,6 +193,7 @@ int RunTail()
     }
     File.WriteAllText(walCursorPath, JsonSerializer.Serialize(walStates));
     Console.WriteLine($"WAL 增量：本次应用 {applied} 帧。");
+    if (needsRefresh) return 3;
 
     long lastRowid = 0;
     if (options.TryGetValue("--lastrow", out var lastText) && long.TryParse(lastText, out var parsedRow))
@@ -200,10 +204,17 @@ int RunTail()
     Console.WriteLine($"会话 {session}：rowid > {lastRowid} 共 {messages.Count} 条消息");
     var visible = messages.Count <= 20 ? messages : messages.Skip(messages.Count - 5).ToList();
     foreach (var m in visible)
-        Console.WriteLine($"  {DateTimeOffset.FromUnixTimeSeconds(m.CreateTime).ToLocalTime():yyyy-MM-dd HH:mm:ss} [{m.Sender}] {m.Text}");
+        Console.WriteLine($"  {FormatUnixSeconds(m.CreateTime, true)} [{m.Sender}] {m.Text}");
     if (messages.Count > 0)
         Console.WriteLine($"最新游标：--lastrow {messages[^1].RowId}");
     return 0;
+}
+
+static string FormatUnixSeconds(long seconds, bool withSeconds = false)
+{
+    if (seconds is < 0 or > 253_402_300_799L) return "未知时间";
+    var local = DateTimeOffset.FromUnixTimeSeconds(seconds).ToLocalTime();
+    return withSeconds ? local.ToString("yyyy-MM-dd HH:mm:ss") : local.ToString("yyyy-MM-dd HH:mm");
 }
 
 static string SafeName(string name)
@@ -233,6 +244,11 @@ static Dictionary<string, string> ParseOptions(string[] args)
     var options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     for (int i = 1; i < args.Length; i++)
     {
+        if (args[i].Equals("--group", StringComparison.OrdinalIgnoreCase))
+        {
+            options["--group"] = "";
+            continue;
+        }
         if (args[i].StartsWith("--", StringComparison.Ordinal))
         {
             var value = i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal)
@@ -240,7 +256,7 @@ static Dictionary<string, string> ParseOptions(string[] args)
             options[args[i]] = value;
             if (value.Length > 0) i++;
         }
-        else if (i == 1)
+        else if (!options.ContainsKey("session"))
             options["session"] = args[i];
     }
     return options;

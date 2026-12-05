@@ -33,6 +33,8 @@
 | 0.6.14-alpha | [v0.6.14-alpha](v0.6.14-alpha.md) | AI 分析进度条、凑批和冷却倒计时、缩短默认等待（P3-06） |
 | 0.6.15-alpha | [v0.6.15-alpha](v0.6.15-alpha.md) | AI 密钥下拉选择、掩码与云服务报错（P3-01、P3-06） |
 | 0.6.16-alpha | [v0.6.16-alpha](v0.6.16-alpha.md) | AI 分析支持组合分开的日期和时间证据（P3-02、P3-03） |
+| 0.6.17-alpha | [v0.6.17-alpha](v0.6.17-alpha.md) | 安全加固、核心重构与公共直读底层抽象 `StudentReminder.LocalDb.Common` |
+| 0.6.18-alpha | [v0.6.18-alpha](v0.6.18-alpha.md) | AI 时间证据原文校验容错（排版空格与同消息年份拼接）及可读核对提示 |
 
 ## 遗留问题
 

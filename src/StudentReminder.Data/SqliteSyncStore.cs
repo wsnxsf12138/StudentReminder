@@ -92,29 +92,46 @@ public sealed partial class SqliteMessageRepository
             if (await bind.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("来源配置已变化，请重新检查连接。");
         }
+
+        string? adapter;
+        using (var adapterQuery = Command(connection, transaction, "SELECT adapter FROM source_configs WHERE source_id=$source;", ("$source", sourceId)))
+            adapter = await adapterQuery.ExecuteScalarAsync(cancellationToken) as string;
+
         foreach (var conversation in conversations)
         {
             if (string.IsNullOrWhiteSpace(conversation.Id) || conversation.Id.Length > 512 || conversation.Type is not ("group" or "private"))
                 throw new ArgumentException("无效会话。");
+            if (conversation.Id is "0") continue;
+            var internalId = SourceKeys.Hash(sourceId, conversation.Id);
             using var command = Command(connection, transaction, """
                 INSERT INTO conversations(id,source_id,external_id,name,type) VALUES($id,$source,$external,$name,$type)
                 ON CONFLICT(id) DO UPDATE SET name=$name,type=$type;
-                """, ("$id", SourceKeys.Hash(sourceId, conversation.Id)), ("$source", sourceId),
+                """, ("$id", internalId), ("$source", sourceId),
                 ("$external", conversation.Id), ("$name", conversation.Name), ("$type", conversation.Type));
             await command.ExecuteNonQueryAsync(cancellationToken);
-            using var backfill = Command(connection, transaction, """
-                UPDATE messages SET payload_json=json_set(payload_json,'$.conversation_name',$name)
-                WHERE conversation_id=$id AND json_extract(payload_json,'$.conversation_name')=$external
-                    AND EXISTS (SELECT 1 FROM source_configs c
-                        WHERE c.source_id=messages.source_id AND c.adapter='qqlocal');
-                """, ("$id", SourceKeys.Hash(sourceId, conversation.Id)),
-                ("$name", conversation.Name), ("$external", conversation.Id));
-            await backfill.ExecuteNonQueryAsync(cancellationToken);
+            if (adapter == "qqlocal" && !string.Equals(conversation.Name, conversation.Id, StringComparison.Ordinal))
+            {
+                using var backfill = Command(connection, transaction, """
+                    UPDATE messages SET payload_json=json_set(payload_json,'$.conversation_name',$name)
+                    WHERE conversation_id=$id AND json_extract(payload_json,'$.conversation_name')=$external;
+                    """, ("$id", internalId), ("$name", conversation.Name), ("$external", conversation.Id));
+                await backfill.ExecuteNonQueryAsync(cancellationToken);
+            }
         }
         // QQ NT leaves placeholder rows with peer "0"/"" that older builds could persist
-        // as a bogus conversation. Re-reading sessions drops them for this source.
+        // as a bogus conversation. Drop their cursors and remove unreferenced rows safely.
+        using (var cleanupCursors = Command(connection, transaction, """
+            DELETE FROM sync_cursors WHERE source_id=$source AND conversation_id IN (
+                SELECT id FROM conversations WHERE source_id=$source AND external_id IN ('','0')
+            );
+            """, ("$source", sourceId)))
+        {
+            await cleanupCursors.ExecuteNonQueryAsync(cancellationToken);
+        }
         using (var cleanup = Command(connection, transaction, """
-            DELETE FROM conversations WHERE source_id=$source AND external_id IN ('','0');
+            DELETE FROM conversations WHERE source_id=$source AND external_id IN ('','0')
+                AND NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id=conversations.id);
+            UPDATE conversations SET selected=0 WHERE source_id=$source AND external_id IN ('','0');
             """, ("$source", sourceId)))
         {
             await cleanup.ExecuteNonQueryAsync(cancellationToken);
@@ -168,31 +185,47 @@ public sealed partial class SqliteMessageRepository
         using var connection = await OpenAsync(cancellationToken);
         using var transaction = connection.BeginTransaction();
         await EnsureAuthorizedAsync(connection, transaction, source, conversationId, cancellationToken);
-        for (var index = 0; index < normalized.Length; index++)
+        var messageIds = normalized.Select(m => m.MessageId).Where(id => id is not null).Distinct(StringComparer.Ordinal).ToArray();
+        if (messageIds.Length > 0)
         {
-            if (normalized[index].MessageId is not { } messageId) continue;
-            using var recalled = Command(connection, transaction, """
-                SELECT 1 FROM recall_markers WHERE source_id=$source AND conversation_external_id=$conversation AND message_external_id=$message;
-                """, ("$source", source.Id), ("$conversation", conversationId), ("$message", messageId));
-            if (await recalled.ExecuteScalarAsync(cancellationToken) is not null)
-                normalized[index] = normalized[index] with { IsRecalled = true, OriginEvent = "message.revoke" };
+            var recalledIds = new HashSet<string>(StringComparer.Ordinal);
+            using var recalledQuery = Command(connection, transaction, """
+                SELECT message_external_id FROM recall_markers
+                WHERE source_id=$source AND conversation_external_id=$conversation
+                    AND message_external_id IN (SELECT value FROM json_each($ids));
+                """, ("$source", source.Id), ("$conversation", conversationId), ("$ids", JsonSerializer.Serialize(messageIds)));
+            using var reader = await recalledQuery.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) recalledIds.Add(reader.GetString(0));
+            if (recalledIds.Count > 0)
+            {
+                for (var index = 0; index < normalized.Length; index++)
+                {
+                    if (normalized[index].MessageId is { } mid && recalledIds.Contains(mid))
+                        normalized[index] = normalized[index] with { IsRecalled = true, OriginEvent = "message.revoke" };
+                }
+            }
         }
         var isLocalReader = source.Adapter is "wxlocal" or "qqlocal";
-        var result = await SaveBatchCoreAsync(connection, transaction, normalized, cancellationToken, isLocalReaderSync: isLocalReader);
+        var result = await SaveBatchCoreAsync(connection, transaction, normalized, cancellationToken, isLocalReaderSync: isLocalReader, clock: clock);
+        var now = Format(clock.GetUtcNow());
         if (page.NextCursor is not null)
         {
             using var cursor = Command(connection, transaction, """
                 INSERT INTO sync_cursors(source_id,conversation_id,cursor_json,updated_at) VALUES($source,$conversation,$cursor,$time)
                 ON CONFLICT(source_id,conversation_id) DO UPDATE SET cursor_json=$cursor,updated_at=$time;
                 """, ("$source", source.Id), ("$conversation", SourceKeys.Hash(source.Id, conversationId)),
-                ("$cursor", page.NextCursor), ("$time", Format(DateTimeOffset.UtcNow)));
+                ("$cursor", page.NextCursor), ("$time", now));
             await cursor.ExecuteNonQueryAsync(cancellationToken);
         }
         using var health = Command(connection, transaction, "UPDATE sources SET health='ok',last_ok_at=$time WHERE id=$id;",
-            ("$id", source.Id), ("$time", Format(DateTimeOffset.UtcNow)));
+            ("$id", source.Id), ("$time", now));
         await health.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        if (isLocalReader && result.Added != 0) AutomaticWorkAvailable?.Invoke();
+        if (isLocalReader && result.Added != 0)
+        {
+            try { AutomaticWorkAvailable?.Invoke(); }
+            catch { }
+        }
         return result;
     }
 
@@ -204,7 +237,7 @@ public sealed partial class SqliteMessageRepository
         using var marker = Command(connection, transaction, """
             INSERT INTO recall_markers(source_id,conversation_external_id,message_external_id,recalled_at)
             VALUES($source,$conversation,$message,$time) ON CONFLICT DO NOTHING;
-            """, ("$source", source.Id), ("$conversation", conversationId), ("$message", messageId), ("$time", Format(DateTimeOffset.UtcNow)));
+            """, ("$source", source.Id), ("$conversation", conversationId), ("$message", messageId), ("$time", Format(clock.GetUtcNow())));
         await marker.ExecuteNonQueryAsync(cancellationToken);
         var id = SourceKeys.Hash(source.Id, SourceKeys.Hash(source.Id, conversationId), "external", messageId);
         using var query = Command(connection, transaction, "SELECT payload_json FROM messages WHERE id=$id;", ("$id", id));
@@ -226,7 +259,7 @@ public sealed partial class SqliteMessageRepository
         using var command = Command(connection, null, """
             UPDATE sources SET health=CASE WHEN enabled=0 THEN 'disabled' ELSE $code END,
                 last_ok_at=CASE WHEN $ok=1 THEN $time ELSE last_ok_at END WHERE id=$id;
-            """, ("$id", sourceId), ("$code", code), ("$ok", successful ? 1 : 0), ("$time", Format(DateTimeOffset.UtcNow)));
+            """, ("$id", sourceId), ("$code", code), ("$ok", successful ? 1 : 0), ("$time", Format(clock.GetUtcNow())));
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 

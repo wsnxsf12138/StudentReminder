@@ -58,8 +58,8 @@ public sealed class QqMessageReader : IDisposable
     {
         _names.Clear();
         _groupNames.Clear();
-        LoadNameMap("profile_info.db", _names);
         LoadQqNtBuddyNames();
+        LoadNameMap("profile_info.db", _names);
         LoadQqNtPublicAccountNames();
         LoadQqNtGroupNames();
         LoadQqNtGroupMembers();
@@ -216,13 +216,15 @@ public sealed class QqMessageReader : IDisposable
         catch (IOException) { }
     }
 
+    private static string QuoteId(string identifier) => "\"" + identifier.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
+
     private static void ReadNameMap(SqliteConnection connection, string table,
         string uidCol, string nameCol, Dictionary<string, string> target)
     {
         try
         {
             using var command = connection.CreateCommand();
-            command.CommandText = $"select \"{uidCol}\", \"{nameCol}\" from \"{table}\"";
+            command.CommandText = $"select {QuoteId(uidCol)}, {QuoteId(nameCol)} from {QuoteId(table)}";
             using var reader = command.ExecuteReader();
             while (reader.Read())
             {
@@ -253,7 +255,7 @@ public sealed class QqMessageReader : IDisposable
     {
         var columns = new HashSet<string>(StringComparer.Ordinal);
         using var command = connection.CreateCommand();
-        command.CommandText = $"PRAGMA table_info(\"{table}\")";
+        command.CommandText = $"PRAGMA table_info({QuoteId(table)})";
         using var reader = command.ExecuteReader();
         while (reader.Read()) columns.Add(reader.GetString(1));
         return columns;
@@ -327,11 +329,18 @@ public sealed class QqMessageReader : IDisposable
         if (!_hasPrivatePeerNumber || !id.StartsWith("u_", StringComparison.Ordinal))
             return PrivateFallbackName(id, "");
 
-        using var command = _msg.CreateCommand();
-        command.CommandText = $"select min({PeerNumber}), max({PeerNumber}) from c2c_msg_table where \"40021\" = $id";
-        command.Parameters.AddWithValue("$id", id);
-        using var reader = command.ExecuteReader();
-        return PrivateFallbackName(id, reader.Read() ? ReadPeerNumber(reader, 0) : "");
+        try
+        {
+            using var command = _msg.CreateCommand();
+            command.CommandText = $"select min({PeerNumber}), max({PeerNumber}) from c2c_msg_table where \"40021\" = $id";
+            command.Parameters.AddWithValue("$id", id);
+            using var reader = command.ExecuteReader();
+            return PrivateFallbackName(id, reader.Read() ? ReadPeerNumber(reader, 0) : "");
+        }
+        catch (SqliteException)
+        {
+            return PrivateFallbackName(id, "");
+        }
     }
 
     /// <summary>Distinct conversations from the c2c and group tables, ordered by last activity.</summary>
@@ -391,38 +400,47 @@ public sealed class QqMessageReader : IDisposable
     /// <summary>Detect whether a conversation id lives in the group table (true), c2c (false), or neither (null).</summary>
     public bool? IsGroup(string conversationId)
     {
-        try
+        var tables = Tables();
+        if (tables.Contains(GroupTable))
         {
-            using (var command = _msg.CreateCommand())
+            try
             {
-                command.CommandText = $"select count(*) from \"{GroupTable}\" where \"40021\" = $id limit 1";
+                using var command = _msg.CreateCommand();
+                command.CommandText = $"select 1 from \"{GroupTable}\" where \"40021\" = $id limit 1";
                 command.Parameters.AddWithValue("$id", conversationId);
-                if (Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture) > 0) return true;
+                if (command.ExecuteScalar() is not null) return true;
             }
-            using (var command = _msg.CreateCommand())
-            {
-                command.CommandText = $"select count(*) from \"{C2cTable}\" where \"40021\" = $id limit 1";
-                command.Parameters.AddWithValue("$id", conversationId);
-                if (Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture) > 0) return false;
-            }
+            catch (SqliteException) { }
         }
-        catch (SqliteException) { }
+        if (tables.Contains(C2cTable))
+        {
+            try
+            {
+                using var command = _msg.CreateCommand();
+                command.CommandText = $"select 1 from \"{C2cTable}\" where \"40021\" = $id limit 1";
+                command.Parameters.AddWithValue("$id", conversationId);
+                if (command.ExecuteScalar() is not null) return false;
+            }
+            catch (SqliteException) { }
+        }
         return null;
     }
 
     /// <summary>Read messages of one conversation (group or private), ordered by rowid.</summary>
     public IReadOnlyList<QqMessage> ReadMessages(string conversationId, bool group,
-        long? startUnix = null, long? endUnix = null)
+        long? startUnix = null, long? endUnix = null, int? limit = null)
     {
         var table = group ? GroupTable : C2cTable;
         var messages = new List<QqMessage>();
         var withSenderName = HasSenderNameColumn(table);
+        var maxRows = limit is > 0 ? Math.Min(limit.Value, 100_000) : 100_000;
         try
         {
             using var command = _msg.CreateCommand();
+            var sqlLimit = limit is > 0 && startUnix is null && endUnix is null ? $" limit {maxRows}" : "";
             command.CommandText = $"select rowid, \"40001\", \"40050\", \"40020\", \"40033\", \"40013\", \"40800\"" +
                 (withSenderName ? ", \"40093\"" : "") +
-                $" from \"{table}\" where \"40021\" = $id order by rowid asc";
+                $" from \"{table}\" where \"40021\" = $id order by rowid asc{sqlLimit}";
             command.Parameters.AddWithValue("$id", conversationId);
             using var reader = command.ExecuteReader();
             while (reader.Read())
@@ -431,6 +449,7 @@ public sealed class QqMessageReader : IDisposable
                 if (startUnix.HasValue && createTime < startUnix.Value) continue;
                 if (endUnix.HasValue && createTime > endUnix.Value) continue;
                 messages.Add(BuildMessage(reader, conversationId, group, withSenderName));
+                if (messages.Count >= maxRows) break;
             }
         }
         catch (SqliteException) { }
@@ -438,17 +457,18 @@ public sealed class QqMessageReader : IDisposable
     }
 
     /// <summary>Read messages strictly newer than <paramref name="lastRowid"/> (rowid is monotonic).</summary>
-    public IReadOnlyList<QqMessage> ReadMessagesAfter(string conversationId, bool group, long lastRowid)
+    public IReadOnlyList<QqMessage> ReadMessagesAfter(string conversationId, bool group, long lastRowid, int? limit = null)
     {
         var table = group ? GroupTable : C2cTable;
         var messages = new List<QqMessage>();
         var withSenderName = HasSenderNameColumn(table);
+        var maxRows = limit is > 0 ? Math.Min(limit.Value, 100_000) : 100_000;
         try
         {
             using var command = _msg.CreateCommand();
             command.CommandText = $"select rowid, \"40001\", \"40050\", \"40020\", \"40033\", \"40013\", \"40800\"" +
                 (withSenderName ? ", \"40093\"" : "") +
-                $" from \"{table}\" where \"40021\" = $id and rowid > $rowid order by rowid asc";
+                $" from \"{table}\" where \"40021\" = $id and rowid > $rowid order by rowid asc limit {maxRows}";
             command.Parameters.AddWithValue("$id", conversationId);
             command.Parameters.AddWithValue("$rowid", lastRowid);
             using var reader = command.ExecuteReader();
@@ -467,7 +487,7 @@ public sealed class QqMessageReader : IDisposable
         var senderQq = TextOf(reader, 4);
         var direction = reader.IsDBNull(5) ? 0L : Convert.ToInt64(reader.GetValue(5), CultureInfo.InvariantCulture);
         // QQ NT direction: 0 = received, 3 = system notice, 1/2/4/5 = sent by me.
-        var sentByMe = direction != 0 && direction != 3;
+        var sentByMe = direction is 1 or 2 or 4 or 5;
         var blob = ReadBlob(reader, 6);
         var text = blob is null ? "" : ProtoReader.ExtractText(blob);
         var kind = text.Length > 0 ? "text" : "other";

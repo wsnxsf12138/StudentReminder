@@ -108,7 +108,7 @@ public partial class TodayWindow : Window
         {
             loading = false;
             SetControls();
-            if (refreshPending)
+            if (refreshPending && !lifetime.IsCancellationRequested)
             {
                 refreshPending = false;
                 _ = LoadAsync(force: false);
@@ -161,7 +161,7 @@ public partial class TodayWindow : Window
                 return;
             }
             var inputs = entries.Select((item, index) => new AiDigestItem(index + 1, AnalysisText.Prepare(item.Title),
-                item.Category, item.StartsAt, item.DeadlineAt)).ToArray();
+                item.Category, item.StartsAt, item.DeadlineAt, item.StartsOn, item.DeadlineOn)).ToArray();
             ct.ThrowIfCancellationRequested();
             if (!ConfirmPayload($"{selected.Content} · {profile.Model}", ChatCompletionAiProvider.SerializeDigestInput(inputs), ct)) return;
             ct.ThrowIfCancellationRequested();
@@ -195,11 +195,13 @@ public partial class TodayWindow : Window
                 StatusLabel.Text = "摘要已更新，可以重新润色。";
                 return;
             }
-            highlights = new("今日重点 · AI 排序", result.Choices.Select(choice =>
-            {
-                var item = entries[choice.Id - 1];
-                return new LinkRow(item.Id, false, Format(item, choice.Style == "time-first"));
-            }).ToArray());
+            highlights = new("今日重点 · AI 排序", result.Choices
+                .Where(choice => choice.Id >= 1 && choice.Id <= entries.Length)
+                .Select(choice =>
+                {
+                    var item = entries[choice.Id - 1];
+                    return new LinkRow(item.Id, false, Format(item, choice.Style == "time-first"));
+                }).ToArray());
             RenderDigest();
             StatusLabel.Text = "已生成今日重点。";
         }

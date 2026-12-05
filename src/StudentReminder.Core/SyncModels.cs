@@ -60,4 +60,5 @@ public interface ISourceTokenStore
 {
     Task<string?> ReadAsync(string sourceId, CancellationToken cancellationToken = default);
     Task WriteAsync(string sourceId, string token, CancellationToken cancellationToken = default);
+    Task DeleteAsync(string sourceId, CancellationToken cancellationToken = default);
 }

@@ -6,5 +6,6 @@
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.14" />
     <PackageReference Include="System.Text.Encoding.CodePages" Version="11.0.0" />
     <PackageReference Include="ZstdSharp.Port" Version="0.8.5" />
+    <ProjectReference Include="../StudentReminder.LocalDb.Common/StudentReminder.LocalDb.Common.csproj" />
   </ItemGroup>
 </Project>

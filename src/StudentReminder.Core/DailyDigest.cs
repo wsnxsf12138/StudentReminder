@@ -27,6 +27,7 @@ public static class DigestCalendar
         var day = Day(now, zone);
         var today = At(day, TimeOnly.MinValue, zone);
         var tomorrow = At(day.AddDays(1), TimeOnly.MinValue, zone);
+        var horizonEnd = now.AddHours(72);
         var active = events.Select(row => row.Event).Where(item => item.Status == "active").ToArray();
         return new(day, now,
         [
@@ -35,9 +36,11 @@ public static class DigestCalendar
                     item.Details.StartsOn == day || item.Details.DeadlineOn == day)
                 .OrderBy(item => new[] { item.Details.StartsAt, item.Details.DeadlineAt }.Where(Today).Min())
                 .ThenBy(item => item.Id, StringComparer.Ordinal).Select(Entry).ToArray()),
-            new("未来 72 小时截止", active.Where(item => item.Details.DeadlineAt >= now && item.Details.DeadlineAt < now.AddHours(72))
-                .OrderBy(item => item.Details.DeadlineAt).ThenBy(item => item.Id, StringComparer.Ordinal).Select(Entry).ToArray()),
-            new("未完成任务", active.OrderBy(item => item.Details.DeadlineAt ?? DateTimeOffset.MaxValue)
+            new("未来 72 小时截止", active
+                .Where(item => EffectiveDeadline(item.Details, zone) is { } dl && dl >= now && dl < horizonEnd)
+                .OrderBy(item => EffectiveDeadline(item.Details, zone))
+                .ThenBy(item => item.Id, StringComparer.Ordinal).Select(Entry).ToArray()),
+            new("未完成任务", active.OrderBy(item => EffectiveDeadline(item.Details, zone) ?? DateTimeOffset.MaxValue)
                 .ThenBy(item => item.Id, StringComparer.Ordinal).Select(Entry).ToArray()),
             new("重要待确认", candidates.Where(item => item.Status == "pending" && Important(item.Draft))
                 .OrderByDescending(item => item.CreatedAt).ThenBy(item => item.Id, StringComparer.Ordinal)
@@ -46,7 +49,7 @@ public static class DigestCalendar
                     item.Draft.StartsOn, item.Draft.DeadlineOn)).ToArray()),
             new("过去 24 小时新增的重要事项", events
                 .Where(item => item.CreatedAt > now.AddHours(-24) && item.CreatedAt <= now &&
-                    item.Event.Status != "canceled" && Important(item.Event.Details))
+                    item.Event.Status is not ("canceled" or "deleted") && Important(item.Event.Details))
                 .OrderByDescending(item => item.CreatedAt).ThenBy(item => item.Event.Id, StringComparer.Ordinal)
                 .Select(item => Entry(item.Event)).ToArray()),
             new("消息来源异常", sources.Where(item => item.Enabled && item.Health is not ("ok" or "pending" or "disabled" or "stopped"))
@@ -57,6 +60,13 @@ public static class DigestCalendar
         ]);
 
         bool Today(DateTimeOffset? instant) => instant >= today && instant < tomorrow;
+    }
+
+    private static DateTimeOffset? EffectiveDeadline(EventCandidate candidate, TimeZoneInfo zone)
+    {
+        if (candidate.DeadlineAt is { } instant) return instant;
+        if (candidate.DeadlineOn is { } day) return At(day.AddDays(1), TimeOnly.MinValue, zone);
+        return null;
     }
 
     private static bool Important(EventCandidate item) =>

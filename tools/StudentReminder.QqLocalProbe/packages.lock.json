@@ -52,10 +52,17 @@
         "resolved": "11.0.0",
         "contentHash": "awY96r6mK0XalK9GakPsQnh81A3sEoieD42x2VxH2gK9qdE3VYXU3bRuwPOIdqCFJpJdagUJouYapQfTykHTQA=="
       },
+      "studentreminder.localdb.common": {
+        "type": "Project",
+        "dependencies": {
+          "Microsoft.Data.Sqlite": "[10.0.14, )"
+        }
+      },
       "studentreminder.qqlocal": {
         "type": "Project",
         "dependencies": {
           "Microsoft.Data.Sqlite": "[10.0.14, )",
+          "StudentReminder.LocalDb.Common": "[0.6.16-alpha, )",
           "System.Text.Encoding.CodePages": "[11.0.0, )"
         }
       }

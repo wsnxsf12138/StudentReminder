@@ -12,7 +12,7 @@
 
 ## 当前状态
 
-**0.6.16-alpha** 支持从语义相关的分开片段提取日期和时刻。AI 分析窗口显示进度和倒计时，支持保存与切换多把 AI 密钥。首页月历右侧显示选中日期的安排，应用支持本地提醒、错过提醒补报、离线每日摘要和系统托盘。WxLocal 和 QqLocal 各自同步获授权的会话，Moect 提供微信备用导入。可在设置里清除微信和 QQ 直读缓存。 [本版交接](docs/handoffs/v0.6.16-alpha.md)
+**0.6.18-alpha** 优化 AI 时间证据原文校验，支持中文通知常见的排版空格差异（如 `12 月 6 日`）及同条消息独立年份的安全拼接（跨年差异自动标 `uncertain` 核对），并在未命中时附带 AI 原引用提示。在此前 0.6.17-alpha 已完成安全加固、抽取 `StudentReminder.LocalDb.Common`、WAL/DPAPI 修复和 WPF 生命周期治理。 [本版交接](docs/handoffs/v0.6.18-alpha.md) · [Windows 预发行](https://github.com/wsnxsf12138/StudentReminder/releases/tag/v0.6.18-alpha)
 
 ## 项目计划书
 
@@ -69,7 +69,7 @@ dotnet run --project src/StudentReminder.App --configuration Release --no-build 
 ./scripts/New-SyntheticFixtures.ps1
 ```
 
-`src/` 下包含 App、Core、Data、Ingestion、AI 和 Notifications。测试位于 `tests/StudentReminder.Tests`，合成数据位于 `tests/Fixtures`。Windows CI 执行锁定还原、Release 构建和测试。
+`src/` 下包含 App、Core、Data、Ingestion、LocalDb.Common、WxLocal、QqLocal、AI 和 Notifications。测试位于 `tests/StudentReminder.Tests`，合成数据位于 `tests/Fixtures`。Windows CI 执行锁定还原、Release 构建（含 Trial 变体）和测试。
 
 更多记录：[变更说明](CHANGELOG.md)、[版本交接](docs/handoffs/README.md)、[阶段验收](docs/p1-verification.md)、[第三方待验证事项](docs/third-party-audit.md)。每完成一个版本，都生成独立交接文档并保留历史。
 

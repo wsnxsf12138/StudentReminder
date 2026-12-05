@@ -28,8 +28,8 @@ public sealed class ReminderDispatcher(IReminderStore store, IReminderNotificati
         }
         finally
         {
-            if (batch.Due.Count != 0)
-                await store.FinishRemindersAsync(batch.Due, submitted, CancellationToken.None);
+            if (batch.Due.Count != 0 || (submitted && batch.MissedIds is { Count: > 0 }))
+                await store.FinishRemindersAsync(batch.Due, submitted, CancellationToken.None, batch.MissedIds);
         }
         return true;
     }

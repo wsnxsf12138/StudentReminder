@@ -7,6 +7,8 @@ internal sealed record AiCredentialChoice(Guid? Id, string Label, bool IsNew = f
 
 internal sealed class AiCredentialVault(ISourceTokenStore tokens)
 {
+    private readonly SemaphoreSlim gate = new(1, 1);
+
     public async Task<IReadOnlyList<AiCredentialChoice>> ListAsync(string provider, CancellationToken ct)
     {
         var stored = await ReadCatalogAsync(provider, ct);
@@ -25,14 +27,45 @@ internal sealed class AiCredentialVault(ISourceTokenStore tokens)
 
     public async Task<Guid?> AddAsync(string provider, string key, CancellationToken ct)
     {
-        if (key == await ReadAsync(provider, null, ct)) return null;
-        var stored = await ReadCatalogAsync(provider, ct);
-        var existing = stored.FirstOrDefault(entry => entry.Value == key);
-        if (existing is not null) return existing.Id;
-        var entry = new Entry(Guid.NewGuid(), key);
-        stored.Add(entry);
-        await tokens.WriteAsync(CatalogId(provider), JsonSerializer.Serialize(stored), ct);
-        return entry.Id;
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (key == await ReadAsync(provider, null, ct)) return null;
+            var stored = await ReadCatalogAsync(provider, ct);
+            var existing = stored.FirstOrDefault(entry => entry.Value == key);
+            if (existing is not null) return existing.Id;
+            var entry = new Entry(Guid.NewGuid(), key);
+            stored.Add(entry);
+            await tokens.WriteAsync(CatalogId(provider), JsonSerializer.Serialize(stored), ct);
+            return entry.Id;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    public async Task DeleteAsync(string provider, Guid? id, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (id is null)
+            {
+                await tokens.DeleteAsync(SourceKeys.Hash("moect-ai", provider), ct);
+                return;
+            }
+            var stored = await ReadCatalogAsync(provider, ct);
+            if (stored.RemoveAll(entry => entry.Id == id) == 0) return;
+            if (stored.Count == 0)
+                await tokens.DeleteAsync(CatalogId(provider), ct);
+            else
+                await tokens.WriteAsync(CatalogId(provider), JsonSerializer.Serialize(stored), ct);
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
     private async Task<List<Entry>> ReadCatalogAsync(string provider, CancellationToken ct)

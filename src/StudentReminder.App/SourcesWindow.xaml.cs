@@ -28,17 +28,19 @@ public partial class SourcesWindow : Window
         this.changeAnalysisScope = changeAnalysisScope;
         this.runCapture = runCapture;
         InitializeComponent();
-        timer.Tick += async (_, _) =>
+        timer.Tick += Timer_Tick;
+    }
+
+    private async void Timer_Tick(object? sender, EventArgs e)
+    {
+        if (busy || lifetime.IsCancellationRequested) return;
+        try { await RefreshHealthAsync(); }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception)
         {
-            if (busy) return;
-            try { await RefreshHealthAsync(); }
-            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
-            catch (Exception)
-            {
-                HealthIcon.Tag = StatusGlyph.Failure;
-                HealthLabel.Text = "无法刷新本地同步状态。";
-            }
-        };
+            HealthIcon.Tag = StatusGlyph.Failure;
+            HealthLabel.Text = "无法刷新本地同步状态。";
+        }
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -91,8 +93,8 @@ public partial class SourcesWindow : Window
     {
         if (selected is null) return;
         var id = selected.Id;
-        var source = (await Task.Run(() => store.ReadSourcesAsync(lifetime.Token))).Single(row => row.Id == id);
-        if (selected?.Id != id) return;
+        var source = (await Task.Run(() => store.ReadSourcesAsync(lifetime.Token))).FirstOrDefault(row => row.Id == id);
+        if (source is null || selected?.Id != id) return;
         HealthIcon.Tag = TrayStatus.SourceGlyph(source);
         HealthLabel.Text = $"{SourceStatus.Describe(source.Health)} · 最近成功同步：{(source.LastOkAt is { } time ? time.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss zzz") : "尚无记录")}";
     }
@@ -117,7 +119,9 @@ public partial class SourcesWindow : Window
     {
         if (!int.TryParse(PollBox.Text, out var poll) || !int.TryParse(DaysBox.Text, out var days))
         { StatusLabel.Text = "间隔和回溯天数必须是整数。"; return; }
-        var source = new SourceDefinition { Adapter = ((ComboBoxItem)AdapterBox.SelectedItem).Tag.ToString()!,
+        if (AdapterBox.SelectedItem is not ComboBoxItem { Tag: string adapter })
+        { StatusLabel.Text = "请选择数据源类型。"; return; }
+        var source = new SourceDefinition { Adapter = adapter,
             AccountAlias = AliasBox.Text, PollSeconds = poll, LookbackDays = days, UsePush = PushBox.IsChecked == true };
         await RunAsync(() => changeAnalysisScope(async () =>
         {
@@ -186,7 +190,16 @@ public partial class SourcesWindow : Window
             var result = await Task.Run(() => coordinator.RunOnceAsync(source.Id, ct));
             StatusLabel.Text = $"单次同步完成：新增 {result.Added}，重复 {result.Duplicates}，撤回更新 {result.Updated}，冲突 {result.Conflicts}。主窗口点击刷新可查看。";
         }
-        finally { await Task.Run(() => store.SetSourceEnabledAsync(source.Id, false)); await RefreshHealthAsync(); }
+        finally
+        {
+            try { await Task.Run(() => store.SetSourceEnabledAsync(source.Id, false)); }
+            catch (Exception) { }
+            if (!lifetime.IsCancellationRequested)
+            {
+                try { await RefreshHealthAsync(); }
+                catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            }
+        }
     }, lifetime.Token));
 
     private async void Start_Click(object sender, RoutedEventArgs e) => await RunAsync(() => runCapture(async ct =>
@@ -198,7 +211,8 @@ public partial class SourcesWindow : Window
         try { await coordinator.StartAsync(source.Id, ct); }
         catch
         {
-            await Task.Run(() => store.SetSourceEnabledAsync(source.Id, false));
+            try { await Task.Run(() => store.SetSourceEnabledAsync(source.Id, false)); }
+            catch (Exception) { }
             throw;
         }
         await RefreshHealthAsync();
@@ -230,7 +244,7 @@ public partial class SourcesWindow : Window
         await NavigatePendingAsync();
     }
 
-    private void Window_Closed(object? sender, EventArgs e) { timer.Stop(); lifetime.Cancel(); }
+    private void Window_Closed(object? sender, EventArgs e) { timer.Stop(); timer.Tick -= Timer_Tick; lifetime.Cancel(); }
 
     private sealed record SourceRow(SourceDefinition Source)
     {

@@ -7,6 +7,8 @@ public readonly record struct CacheRemovalResult(CacheRemoval Wechat, CacheRemov
 /// <summary>The two app-managed cache trees for one data directory.</summary>
 public sealed class DirectReadCache(string dataDirectory)
 {
+    private readonly SemaphoreSlim clearGate = new(1, 1);
+
     public static string DefaultDataDirectory { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StudentReminder");
 
@@ -40,8 +42,16 @@ public sealed class DirectReadCache(string dataDirectory)
     public async Task<CacheRemovalResult> ClearAfterPauseAsync(Task stopped)
     {
         await stopped.ConfigureAwait(false);
-        return await Task.Run(() => new CacheRemovalResult(Remove(WechatDirectory), Remove(QqDirectory)))
-            .ConfigureAwait(false);
+        await clearGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() => new CacheRemovalResult(Remove(WechatDirectory), Remove(QqDirectory)))
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            clearGate.Release();
+        }
     }
 
     private static CacheRemoval Remove(string path)
@@ -88,9 +98,43 @@ public sealed class DirectReadCache(string dataDirectory)
         if (Directory.Exists(exports))
         {
             Directory.CreateDirectory(active);
-            Directory.Move(exports, Path.Combine(active, "exports"));
+            var targetExports = Path.Combine(active, "exports");
+            if (!Directory.Exists(targetExports))
+                Directory.Move(exports, targetExports);
+            else
+                MergeDirectoryFiles(exports, targetExports);
         }
+        StripReadOnlyAttributes(pending);
         Directory.Delete(pending, recursive: true);
+    }
+
+    private static void MergeDirectoryFiles(string sourceDir, string targetDir)
+    {
+        Directory.CreateDirectory(targetDir);
+        foreach (var file in Directory.EnumerateFiles(sourceDir))
+        {
+            var destination = Path.Combine(targetDir, Path.GetFileName(file));
+            if (File.Exists(destination))
+            {
+                var stem = Path.GetFileNameWithoutExtension(file);
+                var ext = Path.GetExtension(file);
+                destination = Path.Combine(targetDir, $"{stem}-{Guid.NewGuid():N}{ext}");
+            }
+            File.Move(file, destination);
+        }
+        foreach (var sub in Directory.EnumerateDirectories(sourceDir))
+            MergeDirectoryFiles(sub, Path.Combine(targetDir, Path.GetFileName(sub)));
+        Directory.Delete(sourceDir, recursive: true);
+    }
+
+    private static void StripReadOnlyAttributes(string root)
+    {
+        foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+        {
+            var attrs = File.GetAttributes(file);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+                File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
+        }
     }
 
     private static FileAttributes? ReadAttributes(string path)
@@ -112,8 +156,12 @@ public sealed class DirectReadCache(string dataDirectory)
             foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
             {
                 var attributes = File.GetAttributes(entry);
+                var name = Path.GetFileName(entry);
                 if ((attributes & FileAttributes.ReparsePoint) != 0 ||
-                    Path.GetFileName(entry).Equals("messages.db", StringComparison.OrdinalIgnoreCase)) return true;
+                    name.Equals("messages.db", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("messages.db-wal", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("messages.db-shm", StringComparison.OrdinalIgnoreCase))
+                    return true;
                 if ((attributes & FileAttributes.Directory) != 0) pending.Push(entry);
             }
         }

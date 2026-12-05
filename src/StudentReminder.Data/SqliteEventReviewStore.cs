@@ -30,8 +30,10 @@ public sealed partial class SqliteMessageRepository
             SELECT c.id,c.event_id FROM event_candidates c
             JOIN candidate_evidence ce ON ce.candidate_id=c.id JOIN messages previous ON previous.id=ce.message_id
             JOIN messages incoming ON incoming.id=$message
-            WHERE c.fingerprint=$key AND (previous.conversation_id=incoming.conversation_id OR previous.text=incoming.text)
-            ORDER BY CASE c.review_status WHEN 'pending' THEN 1 ELSE 0 END,c.created_at,c.id LIMIT 1;
+            WHERE c.fingerprint=$key
+                AND c.review_status <> 'deleted'
+                AND (previous.conversation_id=incoming.conversation_id OR previous.text=incoming.text)
+            ORDER BY CASE c.review_status WHEN 'pending' THEN 0 ELSE 1 END,c.created_at,c.id LIMIT 1;
             """, ("$key", fingerprint), ("$message", item.Message.Id)))
         using (var reader = await find.ExecuteReaderAsync(ct))
         {

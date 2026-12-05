@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using StudentReminder.Core;
@@ -22,22 +23,27 @@ internal static class EventExtractionJson
         {"type":"object","additionalProperties":false,"required":["candidates"],"properties":{"candidates":{
         "type":"array","maxItems":4,"items":{"type":"object","additionalProperties":false,
         "required":["title","category","action","location","start_refs","deadline_refs","evidence_ids","certainty","ambiguities","change_kind"],
-        "properties":{"title":{"type":"string"},"category":{"enum":["assignment","exam","meeting","notice","registration","payment","activity","other"]},
-        "action":{"type":"string"},"location":{"type":["string","null"]},
+        "properties":{"title":{"type":"string","minLength":1,"maxLength":120},"category":{"enum":["assignment","exam","meeting","notice","registration","payment","activity","other"]},
+        "action":{"type":"string","maxLength":240},"location":{"type":["string","null"],"maxLength":160},
         "start_refs":{"type":"array","maxItems":2,"items":{"$ref":"#/$defs/ref"}},
         "deadline_refs":{"type":"array","maxItems":2,"items":{"$ref":"#/$defs/ref"}},
-        "evidence_ids":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string"}},
-        "certainty":{"enum":["explicit","uncertain"]},"ambiguities":{"type":"array","maxItems":4,"items":{"type":"string"}},
+        "evidence_ids":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","maxLength":8}},
+        "certainty":{"enum":["explicit","uncertain"]},"ambiguities":{"type":"array","maxItems":4,"items":{"type":"string","maxLength":120}},
         "change_kind":{"enum":["new","update","cancel"]}}}}},
         "$defs":{"ref":{"type":"object","additionalProperties":false,"required":["evidence_id","quote"],
-        "properties":{"evidence_id":{"type":"string"},"quote":{"type":"string"}}}}}
+        "properties":{"evidence_id":{"type":"string","maxLength":8},"quote":{"type":"string","maxLength":100}}}}}
         """;
 
     public static IReadOnlyList<ExtractedEvent> Parse(string content, AiInput input, MessageEvidence evidence)
     {
         using var document = JsonDocument.Parse(content, new JsonDocumentOptions { MaxDepth = 12 });
         var root = ReadObject(document.RootElement, "candidates");
-        var items = ReadArray(root["candidates"], 4);
+        return ParseCandidates(root["candidates"], input, evidence);
+    }
+
+    public static IReadOnlyList<ExtractedEvent> ParseCandidates(JsonElement candidatesElement, AiInput input, MessageEvidence evidence)
+    {
+        var items = ReadArray(candidatesElement, 4);
         var results = new List<ExtractedEvent>(items.Length);
         var context = input.Context.Count == 0 ? null : input.Context.ToDictionary(row => row.Id, StringComparer.Ordinal);
         foreach (var item in items)
@@ -82,10 +88,12 @@ internal static class EventExtractionJson
                 starts = new(null, null, starts.Text);
                 deadline = new(null, null, deadline.Text);
             }
+            var rawLocation = ReadOptional(fields["location"], 160);
+            var location = string.IsNullOrWhiteSpace(rawLocation) ? null : rawLocation.Trim();
             var candidate = new EventCandidate
             {
                 Title = title, Category = category, Action = ReadText(fields["action"], 240).Trim(),
-                Location = ReadOptional(fields["location"], 160),
+                Location = location,
                 StartsAt = starts.Instant?.ToUniversalTime(), DeadlineAt = deadline.Instant?.ToUniversalTime(),
                 StartsOn = starts.Date, DeadlineOn = deadline.Date,
                 StartText = starts.Text, DeadlineText = deadline.Text,
@@ -102,76 +110,252 @@ internal static class EventExtractionJson
     private static DateOnly? DayOfInstant(DateTimeOffset? instant, TimeZoneInfo zone) => instant is { } time
         ? DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(time, zone).DateTime) : null;
 
-    private static bool VerifiedExcerpt(string excerpt, string text)
+    private static bool IsInlineSpace(char c) => c is ' ' or '\t' or '\u00A0' or '\u2009' or '\u202F' or '\u3000';
+
+    private static bool IsUnsafeSpaceCollapse(char left, char right) =>
+        (char.IsAsciiDigit(left) && char.IsAsciiDigit(right)) ||
+        (char.IsAsciiLetter(left) && char.IsAsciiLetter(right));
+
+    private static bool TryFindVerifiedExcerpt(string excerpt, string text, out string matchedText)
     {
+        matchedText = "";
         if (string.IsNullOrWhiteSpace(excerpt)) return false;
-        excerpt = excerpt.Normalize(NormalizationForm.FormKC);
+        excerpt = excerpt.Normalize(NormalizationForm.FormKC).Trim();
         text = text.Normalize(NormalizationForm.FormKC);
-        var position = 0;
-        while (position < text.Length)
+        if (excerpt.Length == 0 || text.Length == 0) return false;
+
+        for (var start = 0; start < text.Length; start++)
         {
-            var index = text.IndexOf(excerpt, position, StringComparison.Ordinal);
-            if (index < 0) break;
-            var prefix = text.AsSpan(0, index).TrimEnd();
-            var suffix = text.AsSpan(index + excerpt.Length).TrimStart();
-            if (!IsCutoffPrefix(prefix, excerpt) && !IsCutoffSuffix(suffix)) return true;
-            position = index + 1;
+            if (text[start] != excerpt[0]) continue;
+            var ei = 1;
+            var ti = start + 1;
+            var lastMatchedChar = excerpt[0];
+            var matched = true;
+            while (ei < excerpt.Length)
+            {
+                var exSpace = false;
+                while (ei < excerpt.Length && IsInlineSpace(excerpt[ei])) { exSpace = true; ei++; }
+                if (ei >= excerpt.Length) break;
+
+                var txSpace = false;
+                while (ti < text.Length && IsInlineSpace(text[ti])) { txSpace = true; ti++; }
+                if (ti >= text.Length) { matched = false; break; }
+
+                if (exSpace != txSpace && IsUnsafeSpaceCollapse(lastMatchedChar, excerpt[ei]))
+                {
+                    matched = false;
+                    break;
+                }
+                if (text[ti] != excerpt[ei])
+                {
+                    matched = false;
+                    break;
+                }
+                lastMatchedChar = text[ti];
+                ti++;
+                ei++;
+            }
+            if (!matched) continue;
+
+            var slice = text[start..ti];
+            if (!IsCutoffPrefix(text.AsSpan(0, start), slice) && !IsCutoffSuffix(text.AsSpan(ti), slice))
+            {
+                matchedText = slice;
+                return true;
+            }
         }
         return false;
     }
 
-    private static bool IsCutoffPrefix(ReadOnlySpan<char> prefix, string excerpt)
+    private static bool ContainsStandaloneYear(string text, int year)
     {
-        if (prefix.IsEmpty) return false;
-        if (prefix.EndsWith("北京时间", StringComparison.Ordinal)) return true;
-        if (excerpt.StartsWith("周", StringComparison.Ordinal) || excerpt.StartsWith("星期", StringComparison.Ordinal))
-            return "下本这上每".Contains(prefix[^1]);
-        if (excerpt.StartsWith("后天", StringComparison.Ordinal) && prefix[^1] == '大') return true;
-        if (!char.IsDigit(excerpt[0])) return false;
-        if (char.IsDigit(prefix[^1]) || prefix[^1] is '年' or '月' or '-' or '.' or '/') return true;
-        if (prefix[^1] == ':')
+        var normalized = text.Normalize(NormalizationForm.FormKC);
+        var needle = year.ToString("D4", CultureInfo.InvariantCulture);
+        var pos = 0;
+        while (pos <= normalized.Length - 4)
         {
-            var beforeColon = prefix[..^1].TrimEnd();
-            return !beforeColon.IsEmpty && char.IsDigit(beforeColon[^1]);
+            var idx = normalized.IndexOf(needle, pos, StringComparison.Ordinal);
+            if (idx < 0) return false;
+            var leftDigit = idx > 0 && char.IsAsciiDigit(normalized[idx - 1]);
+            var rightDigit = idx + 4 < normalized.Length && char.IsAsciiDigit(normalized[idx + 4]);
+            if (!leftDigit && !rightDigit) return true;
+            pos = idx + 1;
         }
-        return prefix.EndsWith("凌晨", StringComparison.Ordinal) || prefix.EndsWith("早上", StringComparison.Ordinal) ||
-            prefix.EndsWith("上午", StringComparison.Ordinal) || prefix.EndsWith("中午", StringComparison.Ordinal) ||
-            prefix.EndsWith("下午", StringComparison.Ordinal) || prefix.EndsWith("傍晚", StringComparison.Ordinal) ||
-            prefix.EndsWith("晚上", StringComparison.Ordinal);
+        return false;
     }
 
-    private static bool IsCutoffSuffix(ReadOnlySpan<char> suffix) =>
-        !suffix.IsEmpty && (char.IsDigit(suffix[0]) || suffix[0] is ':' or '：' or '半' or '分' ||
-            (suffix.Length > 1 && suffix[0] is ('+' or '-' or '＋' or '－' or '.' or '/') && char.IsDigit(suffix[1])) ||
-            suffix.StartsWith("UTC", StringComparison.OrdinalIgnoreCase) ||
-            suffix.StartsWith("Z", StringComparison.OrdinalIgnoreCase) ||
-            suffix.StartsWith("北京时间", StringComparison.Ordinal));
+    private static bool TryVerifyDateWithOptionalSplicedYear(string dateQuote, string text, DateTimeOffset sentAt,
+        TimeZoneInfo zone, string label, out string verifiedText, out string? warning)
+    {
+        warning = null;
+        if (TryFindVerifiedExcerpt(dateQuote, text, out _))
+        {
+            verifiedText = dateQuote.Trim();
+            return true;
+        }
+
+        if (!EventTimeParser.TrySplitExplicitYearDate(dateQuote, out var year, out var shortDate))
+        {
+            verifiedText = "";
+            return false;
+        }
+        if (!ContainsStandaloneYear(text, year) || !TryFindVerifiedExcerpt(shortDate, text, out _))
+        {
+            verifiedText = "";
+            return false;
+        }
+
+        var explicitDate = EventTimeParser.ParseDate(dateQuote, sentAt, zone);
+        if (explicitDate is null)
+        {
+            verifiedText = "";
+            return false;
+        }
+
+        var inferredDate = EventTimeParser.ParseDate(shortDate, sentAt, zone);
+        if (inferredDate != explicitDate)
+            warning = $"{label}年份来自同消息别处（{year}年），与消息发送时间推算不一致，请核对。";
+
+        verifiedText = $"{year}年 / {shortDate}";
+        return true;
+    }
+
+    private static string FormatMismatchAmbiguity(string label, string? rawQuote)
+    {
+        if (string.IsNullOrWhiteSpace(rawQuote))
+            return $"{label}时间未在证据原文中找到，已留空请核对。";
+
+        var sb = new StringBuilder(Math.Min(rawQuote.Length, 44));
+        var prevSpace = false;
+        foreach (var ch in rawQuote.Trim())
+        {
+            if (ch is '\r' or '\n' or '\t' || char.IsWhiteSpace(ch))
+            {
+                if (!prevSpace && sb.Length > 0) sb.Append(' ');
+                prevSpace = true;
+            }
+            else if (!char.IsControl(ch))
+            {
+                sb.Append(ch);
+                prevSpace = false;
+            }
+            if (sb.Length >= 40) break;
+        }
+        var cleaned = sb.ToString().TrimEnd();
+        if (cleaned.Length == 0) return $"{label}时间未在证据原文中找到，已留空请核对。";
+        if (sb.Length >= 40 && rawQuote.Trim().Length > 40) cleaned += "…";
+        return $"{label}时间未在证据原文中找到（AI 给出：{cleaned}），已留空请核对。";
+    }
+
+    private static bool IsCutoffPrefix(ReadOnlySpan<char> rawPrefix, string excerpt)
+    {
+        var trimmed = rawPrefix.TrimEnd();
+        if (trimmed.IsEmpty) return false;
+        if (trimmed.EndsWith("北京时间", StringComparison.Ordinal)) return true;
+        if (excerpt.StartsWith("周", StringComparison.Ordinal) || excerpt.StartsWith("星期", StringComparison.Ordinal))
+            return "下本这上每".Contains(trimmed[^1]);
+        if (excerpt.StartsWith("后天", StringComparison.Ordinal) && trimmed[^1] == '大') return true;
+        if (!char.IsDigit(excerpt[0])) return false;
+
+        if (!rawPrefix.IsEmpty)
+        {
+            var prev = rawPrefix[^1];
+            if (char.IsDigit(prev) || prev is '年' or '月' or '.' or '/') return true;
+            if (prev == '-' && !IsRangeHyphenPrefix(rawPrefix[..^1])) return true;
+            if (prev == ':')
+            {
+                var beforeColon = rawPrefix[..^1].TrimEnd();
+                if (!beforeColon.IsEmpty && char.IsDigit(beforeColon[^1])) return true;
+            }
+        }
+
+        return trimmed.EndsWith("凌晨", StringComparison.Ordinal) || trimmed.EndsWith("早上", StringComparison.Ordinal) ||
+            trimmed.EndsWith("上午", StringComparison.Ordinal) || trimmed.EndsWith("中午", StringComparison.Ordinal) ||
+            trimmed.EndsWith("下午", StringComparison.Ordinal) || trimmed.EndsWith("傍晚", StringComparison.Ordinal) ||
+            trimmed.EndsWith("晚上", StringComparison.Ordinal);
+    }
+
+    private static bool IsRangeHyphenPrefix(ReadOnlySpan<char> beforeHyphen)
+    {
+        if (beforeHyphen.IsEmpty) return false;
+        var last = beforeHyphen[^1];
+        if (last is '日' or '号' or '点' or '时' or '分' or '半') return true;
+        // Clock like "14:00-" or "9:30-"
+        var colon = beforeHyphen.LastIndexOf(':');
+        return colon > 0 && beforeHyphen.Length - colon == 3 &&
+            char.IsDigit(beforeHyphen[colon - 1]) && char.IsDigit(beforeHyphen[^1]) && char.IsDigit(beforeHyphen[^2]);
+    }
+
+    private static bool IsCutoffSuffix(ReadOnlySpan<char> rawSuffix, string excerpt)
+    {
+        if (rawSuffix.IsEmpty) return false;
+        var first = rawSuffix[0];
+        if (char.IsDigit(first) || first is ':' or '：' or '半' or '分') return true;
+        if (rawSuffix.Length > 1 && first is ('+' or '＋' or '.' or '/') && char.IsDigit(rawSuffix[1])) return true;
+        if (rawSuffix.Length > 1 && first is ('-' or '－') && char.IsDigit(rawSuffix[1]) && !IsRangeHyphenSuffix(rawSuffix[1..], excerpt))
+            return true;
+        if (rawSuffix.StartsWith("UTC", StringComparison.OrdinalIgnoreCase)) return true;
+        if ((first is 'Z' or 'z') && (rawSuffix.Length == 1 || !char.IsAsciiLetterOrDigit(rawSuffix[1]))) return true;
+        if (rawSuffix.TrimStart().StartsWith("北京时间", StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    private static bool IsRangeHyphenSuffix(ReadOnlySpan<char> afterHyphen, string excerpt)
+    {
+        if (excerpt.Contains('T', StringComparison.Ordinal)) return false;
+        // Reject year/month prefix followed by -MM / -DD (e.g. "2026-11" or "2026").
+        if (afterHyphen.Length >= 4 && char.IsDigit(afterHyphen[0]) && char.IsDigit(afterHyphen[1]) && afterHyphen[2] == '-' && char.IsDigit(afterHyphen[3]))
+            return false;
+        // Accept date range like "-11月6日" or clock range like "-16:00" / "-18点".
+        var index = 0;
+        while (index < afterHyphen.Length && char.IsDigit(afterHyphen[index])) index++;
+        if (index is < 1 or > 2 || index >= afterHyphen.Length) return false;
+        return afterHyphen[index] is '月' or '点' or '时' or ':' or '：';
+    }
 
     private static ResolvedTime Resolve(string? excerpt, string text, DateTimeOffset sentAt, TimeZoneInfo zone,
         List<string> ambiguities, string label)
     {
         if (excerpt is null) return default;
-        if (!VerifiedExcerpt(excerpt, text))
+        if (TryFindVerifiedExcerpt(excerpt, text, out _))
         {
-            if (TryResolveSeparated(excerpt, text, sentAt, zone) is { } separated) return separated;
-            ambiguities.Add($"{label}时间与证据原文不一致。");
-            return default;
+            var instant = EventTimeParser.Parse(excerpt, sentAt, zone);
+            if (instant is not null) return new(instant, null, excerpt);
+            var date = EventTimeParser.ParseDate(excerpt, sentAt, zone);
+            ambiguities.Add(date.HasValue ? $"{label}时刻待补录（原文：{excerpt}）" : $"{label}时间待补录（原文：{excerpt}）");
+            return new(null, date, excerpt);
         }
-        var instant = EventTimeParser.Parse(excerpt, sentAt, zone);
-        if (instant is not null) return new(instant, null, excerpt);
-        var date = EventTimeParser.ParseDate(excerpt, sentAt, zone);
-        ambiguities.Add(date.HasValue ? $"{label}时刻待补录（原文：{excerpt}）" : $"{label}时间待补录（原文：{excerpt}）");
-        return new(null, date, excerpt);
+
+        if (TryResolveSeparated(excerpt, text, sentAt, zone, label, ambiguities) is { } separated) return separated;
+
+        if (TryVerifyDateWithOptionalSplicedYear(excerpt, text, sentAt, zone, label, out var evidenceDate, out var yearWarning) &&
+            EventTimeParser.ParseDate(excerpt, sentAt, zone) is { } splicedDate)
+        {
+            if (yearWarning is not null) ambiguities.Add(yearWarning);
+            ambiguities.Add($"{label}时刻待补录（原文：{evidenceDate}）");
+            return new(null, splicedDate, evidenceDate);
+        }
+
+        ambiguities.Add(FormatMismatchAmbiguity(label, excerpt));
+        return default;
     }
 
-    private static ResolvedTime? TryResolveSeparated(string excerpt, string text, DateTimeOffset sentAt, TimeZoneInfo zone)
+    private static ResolvedTime? TryResolveSeparated(string excerpt, string text, DateTimeOffset sentAt, TimeZoneInfo zone,
+        string label, List<string> ambiguities)
     {
-        var combined = string.Concat(excerpt.Split(" / ", 2, StringSplitOptions.TrimEntries));
+        var parts = excerpt.Split(" / ", 2, StringSplitOptions.TrimEntries);
+        var combined = parts.Length == 2 ? $"{parts[0]} {parts[1]}" : parts[0];
         var instant = EventTimeParser.Parse(combined, sentAt, zone);
         if (instant is null) return null;
         foreach (var (date, clock) in EventTimeParser.SplitDateAndClock(combined))
-            if (VerifiedExcerpt(date, text) && VerifiedExcerpt(clock, text))
-                return new(instant, null, $"{date} / {clock}");
+        {
+            if (TryVerifyDateWithOptionalSplicedYear(date, text, sentAt, zone, label, out var matchedDate, out var yearWarning) &&
+                TryFindVerifiedExcerpt(clock, text, out _))
+            {
+                if (yearWarning is not null) ambiguities.Add(yearWarning);
+                return new(instant, null, $"{matchedDate} / {clock}");
+            }
+        }
         return null;
     }
 
@@ -189,23 +373,38 @@ internal static class EventExtractionJson
         var first = references[0];
         if (references.Length == 1) return Resolve(first.Quote, first.Message.Text, first.Message.SentAt, zone, ambiguities, label);
         var second = references[1];
-        var combined = first.Quote.Trim() + second.Quote.Trim();
-        var verifiedTogether = first.Message.Id == second.Message.Id && VerifiedExcerpt(combined, first.Message.Text);
-        if (!verifiedTogether && !VerifiedExcerpt(first.Quote, first.Message.Text))
+        var trimmedFirst = first.Quote.Trim();
+        var trimmedSecond = second.Quote.Trim();
+        var spacedCombined = $"{trimmedFirst} {trimmedSecond}";
+        var verifiedTogether = first.Message.Id == second.Message.Id &&
+            (TryFindVerifiedExcerpt(trimmedFirst + trimmedSecond, first.Message.Text, out _) ||
+             TryFindVerifiedExcerpt(spacedCombined, first.Message.Text, out _));
+
+        var firstText = trimmedFirst;
+        var secondText = trimmedSecond;
+        string? yearWarning = null;
+        if (!verifiedTogether)
         {
-            ambiguities.Add($"{label}时间与证据原文不一致。");
-            return default;
+            if (!TryVerifyDateWithOptionalSplicedYear(first.Quote, first.Message.Text, first.Message.SentAt, zone, label,
+                    out firstText, out yearWarning))
+            {
+                ambiguities.Add(FormatMismatchAmbiguity(label, first.Quote));
+                return default;
+            }
         }
         var date = EventTimeParser.ParseDate(first.Quote, first.Message.SentAt, zone);
-        if (!verifiedTogether && !VerifiedExcerpt(second.Quote, second.Message.Text))
+        if (!verifiedTogether && !TryFindVerifiedExcerpt(second.Quote, second.Message.Text, out secondText))
         {
-            ambiguities.Add($"{label}时间与证据原文不一致。");
-            return new(null, date, first.Quote);
+            if (yearWarning is not null && date.HasValue) ambiguities.Add(yearWarning);
+            ambiguities.Add(FormatMismatchAmbiguity(label, second.Quote));
+            return new(null, date, date.HasValue ? firstText : null);
         }
         var instant = date.HasValue
-            ? EventTimeParser.Parse(combined, first.Message.SentAt, zone) : null;
-        var excerpt = first.Quote + " / " + second.Quote;
-        if (instant is not null && DateOnly.FromDateTime(instant.Value.DateTime) == date) return new(instant, null, excerpt);
+            ? EventTimeParser.Parse(spacedCombined, first.Message.SentAt, zone) : null;
+        var excerpt = verifiedTogether ? first.Quote + " / " + second.Quote : $"{firstText} / {secondText}";
+        if (yearWarning is not null) ambiguities.Add(yearWarning);
+        if (instant is not null && DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(instant.Value, zone).DateTime) == date)
+            return new(instant, null, excerpt);
         ambiguities.Add($"{label}时间无法从所引消息确定。");
         return new(null, date, excerpt);
     }
@@ -215,21 +414,27 @@ internal static class EventExtractionJson
     private static Dictionary<string, JsonElement> ReadObject(JsonElement element, params string[] required)
     {
         if (element.ValueKind != JsonValueKind.Object) throw new JsonException();
-        var result = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        foreach (var field in element.EnumerateObject())
-            if (!required.Contains(field.Name, StringComparer.Ordinal) || !result.TryAdd(field.Name, field.Value)) throw new JsonException();
-        if (result.Count != required.Length) throw new JsonException();
-        return result;
+        var fields = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var property in element.EnumerateObject())
+            if (!fields.TryAdd(property.Name, property.Value)) throw new JsonException();
+        if (fields.Count != required.Length || required.Any(name => !fields.ContainsKey(name))) throw new JsonException();
+        return fields;
     }
 
-    private static JsonElement[] ReadArray(JsonElement value, int max) =>
-        value.ValueKind == JsonValueKind.Array && value.GetArrayLength() <= max
-            ? value.EnumerateArray().ToArray() : throw new JsonException();
+    private static JsonElement[] ReadArray(JsonElement element, int maxItems)
+    {
+        if (element.ValueKind != JsonValueKind.Array || element.GetArrayLength() > maxItems) throw new JsonException();
+        return element.EnumerateArray().ToArray();
+    }
 
-    private static string ReadText(JsonElement value, int max) =>
-        value.ValueKind == JsonValueKind.String && value.GetString() is { } text && text.Length <= max
-            ? text : throw new JsonException();
+    private static string ReadText(JsonElement element, int maxLength)
+    {
+        if (element.ValueKind != JsonValueKind.String) throw new JsonException();
+        var text = element.GetString()!;
+        if (text.Length > maxLength) throw new JsonException();
+        return text;
+    }
 
-    private static string? ReadOptional(JsonElement value, int max) =>
-        value.ValueKind == JsonValueKind.Null ? null : ReadText(value, max);
+    private static string? ReadOptional(JsonElement element, int maxLength) =>
+        element.ValueKind == JsonValueKind.Null ? null : ReadText(element, maxLength);
 }

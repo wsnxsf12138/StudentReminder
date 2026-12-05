@@ -112,7 +112,20 @@ public partial class AiAnalysisWindow : Window
     private void KeyPicker_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (KeyEntry is not null) KeyEntry.Visibility = SelectedCredential.IsNew ? Visibility.Visible : Visibility.Collapsed;
+        if (DeleteKeyButton is not null) DeleteKeyButton.IsEnabled = !SelectedCredential.IsNew;
     }
+
+    private async void DeleteKey_Click(object sender, RoutedEventArgs e) => await RunAsync(async ct =>
+    {
+        var choice = SelectedCredential;
+        if (choice.IsNew) return;
+        if (MessageBox.Show(this, $"从本机凭据库移除“{choice.Label}”？", "删除密钥",
+            MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
+        var providerId = ProviderId;
+        await credentials.DeleteAsync(providerId, choice.Id, ct);
+        await LoadCredentialsAsync(providerId, null, ct);
+        RunStatus.Text = "已从本机移除所选密钥。";
+    });
 
     private async Task LoadCredentialsAsync(string providerId, Guid? selected, CancellationToken ct)
     {
@@ -238,10 +251,9 @@ public partial class AiAnalysisWindow : Window
     private string RequireLocalModel()
     {
         var path = LocalModelPath.Text.Trim();
-        if (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal) ||
-            !string.Equals(Path.GetExtension(path), ".gguf", StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
+        if (!LocalModelPathValidator.TryValidateGgufPath(path, out var fullPath))
             throw new ArgumentException("请选择本机存在的 Qwen3.5 GGUF 文件。");
-        return path;
+        return fullPath;
     }
 
     private async void SaveHybrid_Click(object sender, RoutedEventArgs e) => await RunAsync(async ct =>
@@ -497,7 +509,7 @@ public partial class AiAnalysisWindow : Window
         {
             operation = null;
             operationCancellation = null;
-            localTriage.Dispose();
+            localTriage.Unload();
             SetControls();
             await RefreshStatsAsync();
         }
@@ -563,12 +575,22 @@ public partial class AiAnalysisWindow : Window
     public async void SourceChangeFinished()
     {
         sourceChanging = false;
-        RunStatus.Text = "来源设置已更新，分析已暂停。";
-        await RunAsync(async ct =>
+        if (!IsLoaded || lifetime.IsCancellationRequested) return;
+        try
         {
-            await LoadScopesAsync(ct);
-            RunStatusIcon.Tag = StatusGlyph.Paused;
-        });
+            RunStatus.Text = "来源设置已更新，分析已暂停。";
+            await RunAsync(async ct =>
+            {
+                await LoadScopesAsync(ct);
+                RunStatusIcon.Tag = StatusGlyph.Paused;
+            });
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            if (IsLoaded && !lifetime.IsCancellationRequested)
+                RunStatus.Text = "刷新分析会话列表失败，请点击刷新重试。";
+        }
     }
 
     private async void StatsTimer_Tick(object? sender, EventArgs e) => await RefreshStatsAsync();

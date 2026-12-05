@@ -23,6 +23,7 @@ internal sealed class DesktopReminderRuntime : IReminderNotification, IAsyncDisp
     private readonly Action refreshToday;
     private readonly CancellationTokenSource lifetime = new();
     private Task? running;
+    private bool pendingCheck;
     private bool startup = true;
     private bool recovery = true;
     private bool suspended;
@@ -99,7 +100,13 @@ internal sealed class DesktopReminderRuntime : IReminderNotification, IAsyncDisp
 
     public void RequestCheck()
     {
-        if (lifetime.IsCancellationRequested || suspended || running is { IsCompleted: false }) return;
+        if (lifetime.IsCancellationRequested || suspended) return;
+        if (running is { IsCompleted: false })
+        {
+            pendingCheck = true;
+            return;
+        }
+        pendingCheck = false;
         var now = DateTimeOffset.UtcNow;
         var recovered = recovery || (lastCheck is { } last && now - last > TimeSpan.FromMinutes(1));
         var refreshDigest = timeChanged;
@@ -112,48 +119,61 @@ internal sealed class DesktopReminderRuntime : IReminderNotification, IAsyncDisp
     private async Task CheckAsync(DateTimeOffset now, bool recovered, bool refreshDigest)
     {
         var ct = lifetime.Token;
-        var refresh = recovered;
         try
         {
-            refresh |= await Task.Run(() => reminders.DispatchAsync(now, recovered, startup, ct), ct);
-            startup = false;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-        catch (Exception error)
-        {
-            log.Write(Operation.Failure, errorType: error.GetType().Name);
-            recovery |= recovered;
-            refresh = true;
-        }
-        try
-        {
-            var digest = await Task.Run(async () =>
+            var refresh = recovered;
+            try
             {
-                var zone = TimeZoneInfo.Local;
-                var scheduled = await store.GenerateDailyDigestAsync(now, zone, scheduled: true, ct);
-                if (scheduled is not null || !refreshDigest) return scheduled;
-                return await store.GenerateDailyDigestAsync(now, zone, scheduled: false, ct);
-            }, ct);
-            if ((refresh || digest is not null) && !ct.IsCancellationRequested) refreshToday();
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (Exception error) { log.Write(Operation.Failure, errorType: error.GetType().Name); }
+                refresh |= await Task.Run(() => reminders.DispatchAsync(now, recovered, startup, ct), ct);
+                startup = false;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+            catch (Exception error)
+            {
+                log.Write(Operation.Failure, errorType: error.GetType().Name);
+                recovery |= recovered;
+                refresh = true;
+            }
+            try
+            {
+                var digest = await Task.Run(async () =>
+                {
+                    var zone = TimeZoneInfo.Local;
+                    var scheduled = await store.GenerateDailyDigestAsync(now, zone, scheduled: true, ct);
+                    if (scheduled is not null || !refreshDigest) return scheduled;
+                    return await store.GenerateDailyDigestAsync(now, zone, scheduled: false, ct);
+                }, ct);
+                if ((refresh || digest is not null) && !ct.IsCancellationRequested) refreshToday();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch (Exception error) { log.Write(Operation.Failure, errorType: error.GetType().Name); }
 
-        try
-        {
-            var sources = await Task.Run(() => store.ReadSourcesAsync(ct), ct);
-            if (ct.IsCancellationRequested) return;
-            trayStatus.UpdateSources(sources);
-            UpdateTrayIcon();
+            try
+            {
+                var sources = await Task.Run(() => store.ReadSourcesAsync(ct), ct);
+                if (ct.IsCancellationRequested) return;
+                trayStatus.UpdateSources(sources);
+                UpdateTrayIcon();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch (Exception error) { log.Write(Operation.Failure, errorType: error.GetType().Name); }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (Exception error) { log.Write(Operation.Failure, errorType: error.GetType().Name); }
+        finally
+        {
+            running = null;
+            if (pendingCheck && !ct.IsCancellationRequested && !suspended)
+            {
+                pendingCheck = false;
+                RequestCheck();
+            }
+        }
     }
 
     private void Tick(object? sender, EventArgs e) => RequestCheck();
 
     private void PowerChanged(object sender, PowerModeChangedEventArgs e) => dispatcher.BeginInvoke(() =>
     {
+        if (lifetime.IsCancellationRequested) return;
         if (e.Mode == PowerModes.Suspend) suspended = true;
         if (e.Mode != PowerModes.Resume) return;
         suspended = false;
@@ -165,6 +185,7 @@ internal sealed class DesktopReminderRuntime : IReminderNotification, IAsyncDisp
 
     private void TimeChanged(object? sender, EventArgs e) => dispatcher.BeginInvoke(() =>
     {
+        if (lifetime.IsCancellationRequested) return;
         TimeZoneInfo.ClearCachedData();
         timeChanged = true;
         RequestCheck();
@@ -192,8 +213,12 @@ internal sealed class DesktopReminderRuntime : IReminderNotification, IAsyncDisp
         }, DispatcherPriority.Normal, ct).Task;
     }
 
-    public void ShowMessage(string message) =>
-        icon.ShowBalloonTip(5000, "学生事务助理", message, Forms.ToolTipIcon.Info);
+    public void ShowMessage(string message)
+    {
+        if (lifetime.IsCancellationRequested) return;
+        var safe = message.Length <= 240 ? message : message[..239] + "…";
+        icon.ShowBalloonTip(5000, "学生事务助理", safe, Forms.ToolTipIcon.Info);
+    }
 
     private static string ShortTitle(string title)
     {
@@ -208,7 +233,11 @@ internal sealed class DesktopReminderRuntime : IReminderNotification, IAsyncDisp
         SystemEvents.PowerModeChanged -= PowerChanged;
         SystemEvents.TimeChanged -= TimeChanged;
         await lifetime.CancelAsync();
-        if (running is not null) await running;
+        if (running is { } inFlight)
+        {
+            try { await inFlight; }
+            catch (Exception) { }
+        }
         icon.Visible = false;
         icon.Dispose();
         foreach (var image in trayIcons.Values) image.Dispose();

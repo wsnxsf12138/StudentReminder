@@ -5,6 +5,7 @@
   <ItemGroup>
     <ProjectReference Include="../StudentReminder.Core/StudentReminder.Core.csproj" />
     <ProjectReference Include="../StudentReminder.Ingestion/StudentReminder.Ingestion.csproj" />
+    <ProjectReference Include="../StudentReminder.LocalDb.Common/StudentReminder.LocalDb.Common.csproj" />
     <ProjectReference Include="../StudentReminder.WxLocal/StudentReminder.WxLocal.csproj" />
   </ItemGroup>
 </Project>

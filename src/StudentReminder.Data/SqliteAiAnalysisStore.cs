@@ -166,7 +166,9 @@ public sealed partial class SqliteMessageRepository : IAiAnalysisStore
     {
         using var connection = await OpenAsync(ct);
         using var command = Command(connection, null, """
-            INSERT INTO ai_analysis(message_id,status,error_code) VALUES($id,'filtered',$reason) ON CONFLICT DO NOTHING;
+            INSERT INTO ai_analysis(message_id,status,error_code) VALUES($id,'filtered',$reason)
+            ON CONFLICT(message_id) DO UPDATE SET status='filtered',retry_at=NULL,error_code=excluded.error_code
+            WHERE ai_analysis.status='retry';
             """, ("$id", messageId), ("$reason", reason));
         await command.ExecuteNonQueryAsync(ct);
     }
@@ -192,7 +194,8 @@ public sealed partial class SqliteMessageRepository : IAiAnalysisStore
     public async Task<AiBatchReservation> ReserveBatchAsync(IReadOnlyList<AiBatchJob> jobs, AiProfile profile,
         DateTimeOffset since, DateTimeOffset now, TimeZoneInfo zone, CancellationToken ct)
     {
-        if (jobs.Count is < 1 or > AiLimits.MaxBatchJobs || jobs.Any(job => job.Anchor.Scope != jobs[0].Anchor.Scope) ||
+        if (jobs.Count is < 1 or > AiLimits.MaxBatchJobs ||
+            jobs.Any(job => !string.Equals(job.Anchor.Scope.Id, jobs[0].Anchor.Scope.Id, StringComparison.Ordinal)) ||
             jobs.Select(job => job.Anchor.Message.Id).Distinct(StringComparer.Ordinal).Count() != jobs.Count)
             throw new ArgumentException("批次必须由同一会话的不同消息组成。");
         using var connection = await OpenAsync(ct);
@@ -230,7 +233,7 @@ public sealed partial class SqliteMessageRepository : IAiAnalysisStore
             ON CONFLICT(message_id) DO UPDATE SET
                 attempts=CASE WHEN ai_analysis.status='failed' THEN 1 ELSE ai_analysis.attempts+1 END,
                 status=CASE WHEN ai_analysis.status<>'failed' AND ai_analysis.attempts+1 >= $limit THEN 'failed' ELSE 'retry' END,
-                retry_at=CASE WHEN ai_analysis.status<>'failed' AND ai_analysis.attempts+1 >= $limit THEN NULL ELSE excluded.retry_at END,
+                retry_at=excluded.retry_at,
                 error_code='interrupted', last_request_id=$request
             RETURNING attempts;
             """, ("$id", messageId), ("$retry", Format(now.AddMinutes(2))), ("$limit", AiLimits.MaxAttempts),
@@ -338,6 +341,11 @@ public sealed partial class SqliteMessageRepository : IAiAnalysisStore
         for (var index = 0; index < reservation.Attempts.Count; index++)
         {
             var job = reservation.Attempts[index].Job;
+            if (extraction.JobErrors is { } errors && errors[index] is { } errorCode)
+            {
+                await SaveFailureAsync(connection, transaction, job.Anchor.Message.Id, requestId, errorCode, null, ct);
+                continue;
+            }
             await CompleteJobAsync(connection, transaction, job.Anchor, requestId, extraction.Results[index], since, ct, job.Context);
         }
         await transaction.CommitAsync(ct);
@@ -367,7 +375,7 @@ public sealed partial class SqliteMessageRepository : IAiAnalysisStore
     {
         foreach (var snapshot in context)
         {
-            if (snapshot.Scope != scope ||
+            if (!string.Equals(snapshot.Scope.Id, scope.Id, StringComparison.Ordinal) ||
                 await ReadAuthorizedCoreAsync(connection, transaction, scope, snapshot.Message.Id, since, ct) is not { } current ||
                 !SameInput(snapshot, current)) return false;
         }

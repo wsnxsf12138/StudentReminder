@@ -9,6 +9,7 @@ namespace StudentReminder.AI;
 public sealed class ChatCompletionAiProvider : IAiProvider, IAiBatchProvider, IDisposable
 {
     private const int MaxResponseBytes = 256 * 1024;
+    private static readonly TimeSpan MaxRetryAfter = TimeSpan.FromMinutes(30);
     private const string NoticeRules = """
         校内课程、院系、教务、社团的明确通知、公告、公示和资料发布，即使无需行动或没有日期，也可以提取为 notice。
         问卷调查填写、信息填报、登记表打印和材料上交也属于 notice。action 写出实际步骤、提交对象和办理路径。
@@ -26,6 +27,7 @@ public sealed class ChatCompletionAiProvider : IAiProvider, IAiBatchProvider, ID
         “今天”“明天”“后天”等相对日期照录原词，程序会按引用日期的那条消息的发送时间和时区换算。
         保留时刻和时区。只知道日期时引用日期。日期和时刻语义上指向同一事项的同一时间，
         若分散在同一条或不同消息中，按先日期、后时刻给两条引用，同一条消息允许重复使用它的 evidence_id。
+        引用日期和时间时保留原文中的空格与标点，不要把正文别处未紧挨在一起的年份自行拼到月日前面。
         到场、签到或就座有明确时刻时，在标题或动作里注明这是相应动作的时间。
         不补造时间、地点、身份或证据。不确定时标记 uncertain。没有可提取事项时返回空 candidates 数组。
         """;
@@ -33,8 +35,11 @@ public sealed class ChatCompletionAiProvider : IAiProvider, IAiBatchProvider, ID
 
     public ChatCompletionAiProvider(HttpMessageHandler? handler = null) => client = new(handler ?? new SocketsHttpHandler
     {
-        AllowAutoRedirect = false, ConnectTimeout = TimeSpan.FromSeconds(10)
-    }) { Timeout = Timeout.InfiniteTimeSpan };
+        AllowAutoRedirect = false,
+        ConnectTimeout = TimeSpan.FromSeconds(10),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(10)
+    }, disposeHandler: handler is null)
+    { Timeout = Timeout.InfiniteTimeSpan };
 
     public void ValidateConfig(AiProfile profile, string key)
     {
@@ -111,6 +116,7 @@ public sealed class ChatCompletionAiProvider : IAiProvider, IAiBatchProvider, ID
             区分开始与截止。日期和时刻相邻时连续照录；若片段分开但指向同一事项的同一时间，
             则把照录的两段写成“日期 / 时刻”，例如“今晚 / 19:20”。保留上午、下午、时区等限定。
             “今天”“明天”“后天”等相对日期照录原词，程序会按这条消息的发送时间和时区换算。
+            引用日期和时间时保留原文中的空格与标点，不要把正文别处未紧挨在一起的年份自行拼到月日前面。
             到场、签到或就座有明确时刻时，在标题或动作里注明这是相应动作的时间。缺失时用 null，
             不补造日期、地点或证据。evidence_id 必须为 E1。
             """ + "\n" + NoticeRules + "\n" + EventExtractionJson.Schema,
@@ -121,7 +127,8 @@ public sealed class ChatCompletionAiProvider : IAiProvider, IAiBatchProvider, ID
     public async Task<AiBatchExtraction> ExtractBatchAsync(AiProfile profile, string key, IReadOnlyList<AiBatchJob> jobs,
         CancellationToken ct)
     {
-        if (jobs.Count is < 1 or > AiLimits.MaxBatchJobs || jobs.Any(job => job.Anchor.Scope != jobs[0].Anchor.Scope))
+        if (jobs.Count is < 1 or > AiLimits.MaxBatchJobs ||
+            jobs.Any(job => !string.Equals(job.Anchor.Scope.Id, jobs[0].Anchor.Scope.Id, StringComparison.Ordinal)))
             throw new ArgumentException("每次云端批次最多包含同一会话的 4 条主消息。");
         foreach (var job in jobs) ValidateContextInput(job.Input, job.Anchor.Evidence);
         var outbound = JsonSerializer.Serialize(new
@@ -134,10 +141,10 @@ public sealed class ChatCompletionAiProvider : IAiProvider, IAiBatchProvider, ID
             """ + "\n" + ContextRules + "\n" + NoticeRules +
             "\n每个任务的 candidates 遵守以下候选规范：" + EventExtractionJson.ContextSchema,
             outbound, content => ReadBatchOutput(content, jobs), ct, AiLimits.MaxOutputTokens * jobs.Count);
-        return new(result.Value, result.Usage);
+        return result.Value with { Usage = result.Usage };
     }
 
-    private static IReadOnlyList<IReadOnlyList<ExtractedEvent>> ReadBatchOutput(string content, IReadOnlyList<AiBatchJob> jobs)
+    private static AiBatchExtraction ReadBatchOutput(string content, IReadOnlyList<AiBatchJob> jobs)
     {
         using var json = JsonDocument.Parse(content, new JsonDocumentOptions { MaxDepth = 16 });
         var root = json.RootElement;
@@ -145,15 +152,27 @@ public sealed class ChatCompletionAiProvider : IAiProvider, IAiBatchProvider, ID
         if (root.EnumerateObject().Count() != 1 || returned.GetArrayLength() != jobs.Count) throw new JsonException();
         var ids = Enumerable.Range(0, jobs.Count).ToDictionary(JobId, StringComparer.Ordinal);
         var results = new IReadOnlyList<ExtractedEvent>[jobs.Count];
+        var errors = new string?[jobs.Count];
+        var failedCount = 0;
         foreach (var value in returned.EnumerateArray())
         {
             var id = value.GetProperty("job_id").GetString();
             if (value.EnumerateObject().Count() != 2 || id is null || !ids.Remove(id, out var index)) throw new JsonException();
             var job = jobs[index];
             var candidates = value.GetProperty("candidates");
-            results[index] = EventExtractionJson.Parse(JsonSerializer.Serialize(new { candidates }), job.Input, job.Anchor.Evidence);
+            try
+            {
+                results[index] = EventExtractionJson.ParseCandidates(candidates, job.Input, job.Anchor.Evidence);
+            }
+            catch (JsonException)
+            {
+                results[index] = [];
+                errors[index] = "format";
+                failedCount++;
+            }
         }
-        return results;
+        if (failedCount == jobs.Count) throw new JsonException();
+        return new(results, null, failedCount == 0 ? null : errors);
     }
 
     private static string JobId(int index) => FormattableString.Invariant($"J{index + 1}");
@@ -203,7 +222,7 @@ public sealed class ChatCompletionAiProvider : IAiProvider, IAiBatchProvider, ID
 
     private static IReadOnlyList<AiDigestChoice> ReadDigestChoices(string content, IReadOnlyList<AiDigestItem> items)
     {
-        using var json = JsonDocument.Parse(content);
+        using var json = JsonDocument.Parse(content, new JsonDocumentOptions { MaxDepth = 16 });
         var root = json.RootElement;
         var choices = root.GetProperty("choices");
         if (root.EnumerateObject().Count() != 1 || choices.GetArrayLength() is < 1 or > 3)
@@ -241,7 +260,12 @@ public sealed class ChatCompletionAiProvider : IAiProvider, IAiBatchProvider, ID
             payload["max_tokens"] = maxTokens;
             payload["thinking"] = new { type = "disabled" };
         }
-        else payload["max_completion_tokens"] = maxTokens;
+        else
+        {
+            payload["max_completion_tokens"] = maxTokens;
+            if (profile.Model.Contains("seed", StringComparison.OrdinalIgnoreCase))
+                payload["thinking"] = new { type = "disabled" };
+        }
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(60));
@@ -288,13 +312,15 @@ public sealed class ChatCompletionAiProvider : IAiProvider, IAiBatchProvider, ID
             if (body.Length + read > maxBytes) throw new JsonException();
             body.Write(buffer, 0, read);
         }
-        return JsonDocument.Parse(body.ToArray());
+        return JsonDocument.Parse(body.GetBuffer().AsMemory(0, (int)body.Length), new JsonDocumentOptions { MaxDepth = 16 });
     }
 
     private static AiFailureException ToFailure(HttpResponseMessage response)
     {
         var retry = response.Headers.RetryAfter;
         var retryAfter = retry?.Delta ?? (retry?.Date - DateTimeOffset.UtcNow);
+        if (retryAfter <= TimeSpan.Zero) retryAfter = null;
+        if (retryAfter > MaxRetryAfter) retryAfter = MaxRetryAfter;
         var (code, retryable) = response.StatusCode switch
         {
             HttpStatusCode.Unauthorized => ("auth", false),

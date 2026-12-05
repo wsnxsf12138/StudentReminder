@@ -28,6 +28,8 @@ public sealed partial class SqliteMessageRepository : IMessageRepository, ISyncS
     {
         Directory.CreateDirectory(Path.GetDirectoryName(databasePath)!);
         using var connection = await OpenAsync(cancellationToken);
+        using (var wal = Command(connection, null, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"))
+            await wal.ExecuteNonQueryAsync(cancellationToken);
         using var transaction = connection.BeginTransaction();
         using var versionCommand = Command(connection, transaction, "PRAGMA user_version;");
         var version = Convert.ToInt32(await versionCommand.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
@@ -61,15 +63,16 @@ public sealed partial class SqliteMessageRepository : IMessageRepository, ISyncS
         var normalized = messages.Select(MessageValidation.Normalize).ToArray();
         using var connection = await OpenAsync(cancellationToken);
         using var transaction = connection.BeginTransaction();
-        var result = await SaveBatchCoreAsync(connection, transaction, normalized, cancellationToken);
+        var result = await SaveBatchCoreAsync(connection, transaction, normalized, cancellationToken, clock: clock);
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
 
     private static async Task<ImportResult> SaveBatchCoreAsync(SqliteConnection connection, SqliteTransaction transaction,
         IReadOnlyList<NormalizedMessage> normalized, CancellationToken cancellationToken,
-        ICollection<string>? inserted = null, bool isLocalReaderSync = false)
+        ICollection<string>? inserted = null, bool isLocalReaderSync = false, TimeProvider? clock = null)
     {
+        var now = (clock ?? TimeProvider.System).GetUtcNow();
         int added = 0, duplicates = 0, updated = 0, conflicts = 0;
         foreach (var message in normalized)
         {
@@ -87,34 +90,37 @@ public sealed partial class SqliteMessageRepository : IMessageRepository, ISyncS
             using var conversation = Command(connection, transaction, """
                 INSERT INTO conversations(id,source_id,external_id,name,type,last_seen_at)
                 VALUES($id,$source,$external,$name,$type,$time)
-                ON CONFLICT(id) DO UPDATE SET last_seen_at = MAX(last_seen_at, excluded.last_seen_at);
+                ON CONFLICT(id) DO UPDATE SET last_seen_at = COALESCE(MAX(last_seen_at, excluded.last_seen_at), excluded.last_seen_at);
                 """, ("$id", conversationId), ("$source", sourceId), ("$external", message.ConversationId),
                 ("$name", message.ConversationName), ("$type", message.ConversationType), ("$time", Format(message.ReceivedAt)));
             await conversation.ExecuteNonQueryAsync(cancellationToken);
-            using var insert = Command(connection, transaction, """
-                INSERT INTO messages(id,source_id,conversation_id,external_id,dedup_key,sent_at,received_at,text,content_hash,payload_json,status)
-                VALUES($id,$source,$conversation,$external,$key,$sent,$received,$text,$hash,$payload,$status)
-                ON CONFLICT(dedup_key) DO NOTHING;
-                """, ("$id", dedupKey), ("$source", sourceId), ("$conversation", conversationId),
+            var insertSql = isLocalReaderSync
+                ? """
+                  INSERT INTO messages(id,source_id,conversation_id,external_id,dedup_key,sent_at,received_at,text,content_hash,payload_json,status,wxlocal_ingested_at)
+                  VALUES($id,$source,$conversation,$external,$key,$sent,$received,$text,$hash,$payload,$status,$ingested)
+                  ON CONFLICT(dedup_key) DO NOTHING;
+                  """
+                : """
+                  INSERT INTO messages(id,source_id,conversation_id,external_id,dedup_key,sent_at,received_at,text,content_hash,payload_json,status)
+                  VALUES($id,$source,$conversation,$external,$key,$sent,$received,$text,$hash,$payload,$status)
+                  ON CONFLICT(dedup_key) DO NOTHING;
+                  """;
+            using var insert = Command(connection, transaction, insertSql,
+                ("$id", dedupKey), ("$source", sourceId), ("$conversation", conversationId),
                 ("$external", message.MessageId), ("$key", dedupKey), ("$sent", Format(message.SentAt)),
                 ("$received", Format(message.ReceivedAt)), ("$text", message.Text), ("$hash", contentHash),
                 ("$payload", JsonSerializer.Serialize(message, ContractJson.Options)),
                 ("$status", message.IsRecalled ? "recalled" : "active"));
+            if (isLocalReaderSync)
+                insert.Parameters.AddWithValue("$ingested", !message.IsRecalled ? Format(now) : (object)DBNull.Value);
             if (await insert.ExecuteNonQueryAsync(cancellationToken) == 1)
             {
                 added++;
                 inserted?.Add(dedupKey);
-                if (isLocalReaderSync && !message.IsRecalled)
-                {
-                    using var timestamp = Command(connection, transaction,
-                        "UPDATE messages SET wxlocal_ingested_at=$time WHERE id=$id;",
-                        ("$id", dedupKey), ("$time", Format(DateTimeOffset.UtcNow)));
-                    await timestamp.ExecuteNonQueryAsync(cancellationToken);
-                }
             }
             else
             {
-                switch (await HandleDuplicateAsync(connection, transaction, dedupKey, message, cancellationToken))
+                switch (await HandleDuplicateAsync(connection, transaction, dedupKey, message, now, cancellationToken))
                 {
                     case DuplicateKind.Updated: updated++; break;
                     case DuplicateKind.Conflict: conflicts++; break;
@@ -128,7 +134,7 @@ public sealed partial class SqliteMessageRepository : IMessageRepository, ISyncS
     private enum DuplicateKind { Duplicate, Updated, Conflict }
 
     private static async Task<DuplicateKind> HandleDuplicateAsync(SqliteConnection connection,
-        SqliteTransaction transaction, string id, NormalizedMessage incoming, CancellationToken cancellationToken)
+        SqliteTransaction transaction, string id, NormalizedMessage incoming, DateTimeOffset now, CancellationToken cancellationToken)
     {
         NormalizedMessage original;
         string oldStatus;
@@ -142,7 +148,8 @@ public sealed partial class SqliteMessageRepository : IMessageRepository, ISyncS
         var sameEvidence = original.SenderId == incoming.SenderId && original.SentAt == incoming.SentAt
             && original.ContentType == incoming.ContentType && NormalizeText(original.Text) == NormalizeText(incoming.Text);
         var recalled = original.IsRecalled || incoming.IsRecalled;
-        if (!sameEvidence)
+        var isNewRetraction = incoming.IsRecalled && !original.IsRecalled && oldStatus != "conflict";
+        if (!sameEvidence && !isNewRetraction)
         {
             var variantHash = Hash(incoming.SenderId, Format(incoming.SentAt), incoming.ContentType,
                 NormalizeText(incoming.Text), incoming.IsRecalled.ToString());
@@ -150,7 +157,7 @@ public sealed partial class SqliteMessageRepository : IMessageRepository, ISyncS
                 INSERT INTO message_conflicts(message_id,payload_hash,payload_json,detected_at)
                 VALUES($id,$hash,$payload,$time) ON CONFLICT DO NOTHING;
                 """, ("$id", id), ("$hash", variantHash),
-                ("$payload", JsonSerializer.Serialize(incoming, ContractJson.Options)), ("$time", Format(DateTimeOffset.UtcNow)));
+                ("$payload", JsonSerializer.Serialize(incoming, ContractJson.Options)), ("$time", Format(now)));
             await conflict.ExecuteNonQueryAsync(cancellationToken);
         }
         if (sameEvidence && recalled == original.IsRecalled) return DuplicateKind.Duplicate;
@@ -159,12 +166,12 @@ public sealed partial class SqliteMessageRepository : IMessageRepository, ISyncS
             IsRecalled = recalled,
             OriginEvent = recalled ? "message.revoke" : original.OriginEvent
         };
-        var status = !sameEvidence || oldStatus == "conflict" ? "conflict" : recalled ? "recalled" : "active";
+        var status = (!sameEvidence && !isNewRetraction) || oldStatus == "conflict" ? "conflict" : recalled ? "recalled" : "active";
         using var update = Command(connection, transaction,
             "UPDATE messages SET status=$status,payload_json=$payload WHERE id=$id;",
             ("$id", id), ("$status", status), ("$payload", JsonSerializer.Serialize(preserved, ContractJson.Options)));
         await update.ExecuteNonQueryAsync(cancellationToken);
-        return sameEvidence ? DuplicateKind.Updated : DuplicateKind.Conflict;
+        return (sameEvidence || isNewRetraction) ? DuplicateKind.Updated : DuplicateKind.Conflict;
     }
 
     public async Task<IReadOnlyList<StoredMessage>> ReadRecentAsync(int limit = 200, CancellationToken cancellationToken = default)
@@ -191,7 +198,13 @@ public sealed partial class SqliteMessageRepository : IMessageRepository, ISyncS
     private async Task<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
     {
         var connection = new SqliteConnection(connectionString);
-        try { await connection.OpenAsync(cancellationToken); return connection; }
+        try
+        {
+            await connection.OpenAsync(cancellationToken);
+            using var pragma = Command(connection, null, "PRAGMA busy_timeout = 10000;");
+            await pragma.ExecuteNonQueryAsync(cancellationToken);
+            return connection;
+        }
         catch { connection.Dispose(); throw; }
     }
 

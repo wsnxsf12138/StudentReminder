@@ -104,20 +104,22 @@ public sealed partial class SqliteMessageRepository : IReminderStore
             ("$before", Format(missedBefore))))
             await missed.ExecuteNonQueryAsync(ct);
 
-        using var report = Command(connection, transaction, """
-            UPDATE reminders SET reported_at=$now WHERE status IN ('missed','uncertain') AND reported_at IS NULL;
-            """, ("$now", Format(now)));
-        var newlyMissed = await report.ExecuteNonQueryAsync(ct);
+        var missedIds = new List<string>();
+        using (var readMissed = Command(connection, transaction,
+            "SELECT id FROM reminders WHERE status IN ('missed','uncertain') AND reported_at IS NULL;"))
+        using (var reader = await readMissed.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct)) missedIds.Add(reader.GetString(0));
         var due = await ReadReminderRowsAsync(connection, transaction,
             " WHERE r.status='pending' AND r.fire_at <= $now ORDER BY r.fire_at,r.id;", ct, ("$now", Format(now)));
         using var claim = Command(connection, transaction,
             "UPDATE reminders SET status='claimed' WHERE status='pending' AND fire_at <= $now;", ("$now", Format(now)));
         await claim.ExecuteNonQueryAsync(ct);
         await transaction.CommitAsync(ct);
-        return new(due, newlyMissed);
+        return new(due, missedIds.Count, missedIds);
     }
 
-    public async Task FinishRemindersAsync(IReadOnlyList<ReminderRecord> reminders, bool submitted, CancellationToken ct)
+    public async Task FinishRemindersAsync(IReadOnlyList<ReminderRecord> reminders, bool submitted, CancellationToken ct,
+        IReadOnlyList<string>? missedIds = null)
     {
         using var connection = await OpenAsync(ct);
         using var transaction = connection.BeginTransaction();
@@ -128,6 +130,15 @@ public sealed partial class SqliteMessageRepository : IReminderStore
                 """, ("$id", row.Id), ("$status", submitted ? "submitted" : "failed"),
                 ("$error", submitted ? null : "notification"));
             await update.ExecuteNonQueryAsync(ct);
+        }
+        if (submitted && missedIds is { Count: > 0 })
+        {
+            var reportedAt = Format(clock.GetUtcNow());
+            using var report = Command(connection, transaction, """
+                UPDATE reminders SET reported_at=$now
+                WHERE id IN (SELECT value FROM json_each($ids)) AND status IN ('missed','uncertain') AND reported_at IS NULL;
+                """, ("$now", reportedAt), ("$ids", JsonSerializer.Serialize(missedIds)));
+            await report.ExecuteNonQueryAsync(ct);
         }
         await transaction.CommitAsync(ct);
     }
@@ -180,21 +191,21 @@ public sealed partial class SqliteMessageRepository : IReminderStore
     {
         var day = DigestCalendar.Day(now, zone);
         var date = FormatDay(day);
+        using var connection = await OpenAsync(ct);
         if (scheduled)
         {
-            using var connection = await OpenAsync(ct);
             using var read = Command(connection, null, "SELECT scheduled_at FROM digests WHERE digest_date=$day;", ("$day", date));
             if (await read.ExecuteScalarAsync(ct) is string) return null;
-            var preferences = await ReadReminderPreferencesAsync(ct);
+            var preferences = await ReadReminderPreferencesAsync(connection, null, ct);
             if (now < DigestCalendar.At(day, preferences.DigestTime, zone)) return null;
         }
 
-        var events = await ReadDigestEventsAsync(ct);
-        var candidates = await ReadCandidatesAsync(includeReviewed: false, ct);
-        var sources = await ReadSourcesAsync(ct);
+        using var transaction = connection.BeginTransaction();
+        var events = await ReadDigestEventsAsync(connection, transaction, ct);
+        var candidates = await ReadPendingCandidatesAsync(connection, transaction, ct);
+        var sources = await ReadSourcesAsync(connection, transaction, ct);
         var digest = DigestCalendar.Build(now, zone, events, candidates, sources);
-        using var writeConnection = await OpenAsync(ct);
-        using var write = Command(writeConnection, null, """
+        using var write = Command(connection, transaction, """
             INSERT INTO digests(id,digest_date,content_json,generated_at,scheduled_at)
             VALUES($day,$day,$json,$now,$scheduled)
             ON CONFLICT(digest_date) DO UPDATE SET content_json=excluded.content_json,generated_at=excluded.generated_at,
@@ -202,14 +213,50 @@ public sealed partial class SqliteMessageRepository : IReminderStore
             WHERE $scheduled IS NULL OR digests.scheduled_at IS NULL;
             """, ("$day", date), ("$json", JsonSerializer.Serialize(digest, ContractJson.Options)),
             ("$now", Format(now)), ("$scheduled", scheduled ? Format(now) : null));
-        if (await write.ExecuteNonQueryAsync(ct) != 0) return digest;
+        var updated = await write.ExecuteNonQueryAsync(ct);
+        await transaction.CommitAsync(ct);
+        if (updated != 0) return digest;
         return scheduled ? null : await ReadDailyDigestAsync(day, ct);
     }
 
-    private async Task<IReadOnlyList<DigestEvent>> ReadDigestEventsAsync(CancellationToken ct)
+    private static async Task<IReadOnlyList<ReviewCandidate>> ReadPendingCandidatesAsync(SqliteConnection connection,
+        SqliteTransaction transaction, CancellationToken ct)
     {
-        using var connection = await OpenAsync(ct);
-        using var command = Command(connection, null, """
+        using var command = Command(connection, transaction, """
+            SELECT id,payload_json,review_status,change_kind,event_id,created_at FROM event_candidates
+            WHERE review_status='pending' ORDER BY created_at DESC,id;
+            """);
+        using var reader = await command.ExecuteReaderAsync(ct);
+        var rows = new List<ReviewCandidate>();
+        while (await reader.ReadAsync(ct)) rows.Add(ReadCandidate(reader));
+        return rows;
+    }
+
+    private static async Task<IReadOnlyList<SourceDefinition>> ReadSourcesAsync(SqliteConnection connection,
+        SqliteTransaction transaction, CancellationToken ct)
+    {
+        using var query = Command(connection, transaction, """
+            SELECT c.adapter,s.account_alias,c.port,c.poll_seconds,c.lookback_days,s.enabled,c.revision,s.health,s.last_ok_at,c.use_push,c.provider_account
+            FROM source_configs c JOIN sources s ON s.id=c.source_id ORDER BY s.type,s.account_alias;
+            """);
+        using var reader = await query.ExecuteReaderAsync(ct);
+        var result = new List<SourceDefinition>();
+        while (await reader.ReadAsync(cancellationToken: ct)) result.Add(new SourceDefinition
+        {
+            Adapter = reader.GetString(0), AccountAlias = reader.GetString(1), Port = reader.GetInt32(2),
+            PollSeconds = reader.GetInt32(3), LookbackDays = reader.GetInt32(4), Enabled = reader.GetInt32(5) == 1,
+            Revision = reader.GetInt64(6), Health = reader.GetString(7),
+            UsePush = reader.GetInt32(9) == 1,
+            ProviderAccount = reader.IsDBNull(10) ? null : reader.GetString(10),
+            LastOkAt = reader.IsDBNull(8) ? null : DateTimeOffset.Parse(reader.GetString(8), CultureInfo.InvariantCulture)
+        });
+        return result;
+    }
+
+    private static async Task<IReadOnlyList<DigestEvent>> ReadDigestEventsAsync(SqliteConnection connection,
+        SqliteTransaction transaction, CancellationToken ct)
+    {
+        using var command = Command(connection, transaction, """
             SELECT e.id,r.payload_json,e.status,e.version,e.updated_at,first.changed_at
             FROM events e JOIN event_versions r ON r.event_id=e.id AND r.version=e.version
             JOIN event_versions first ON first.event_id=e.id AND first.version=1 WHERE e.status<>'deleted';

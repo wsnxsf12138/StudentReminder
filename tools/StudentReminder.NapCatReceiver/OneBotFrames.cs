@@ -24,7 +24,15 @@ internal static class OneBotFrames
                     yield break;
                 }
                 length += frame.Count;
-                if (length == MaxFrameBytes && !frame.EndOfMessage) yield break;
+                if (length == MaxFrameBytes && !frame.EndOfMessage)
+                {
+                    try
+                    {
+                        await socket.CloseOutputAsync(WebSocketCloseStatus.MessageTooBig, "frame too large", cancellationToken);
+                    }
+                    catch (Exception) { }
+                    yield break;
+                }
             } while (!frame.EndOfMessage);
             if (frame.MessageType == WebSocketMessageType.Text) yield return bytes.AsMemory(0, length);
         }

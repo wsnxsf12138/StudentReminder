@@ -55,7 +55,8 @@ public sealed record AiBatchJob(AiWorkItem Anchor, AiInput Input, IReadOnlyList<
 public sealed record AiBatchAttempt(AiBatchJob Job, int Attempt);
 public sealed record AiBatchReservation(long? RequestId, IReadOnlyList<AiBatchAttempt> Attempts,
     DateTimeOffset? AvailableAt = null, bool DailyLimit = false);
-public sealed record AiBatchExtraction(IReadOnlyList<IReadOnlyList<ExtractedEvent>> Results, AiUsage? Usage);
+public sealed record AiBatchExtraction(IReadOnlyList<IReadOnlyList<ExtractedEvent>> Results, AiUsage? Usage,
+    IReadOnlyList<string?>? JobErrors = null);
 public sealed record AiBatchFailure(AiBatchAttempt Attempt, DateTimeOffset? RetryAt);
 
 public interface IAiBatchProvider
@@ -63,7 +64,8 @@ public interface IAiBatchProvider
     Task<AiBatchExtraction> ExtractBatchAsync(AiProfile profile, string key, IReadOnlyList<AiBatchJob> jobs, CancellationToken ct);
 }
 
-public sealed record AiDigestItem(int Id, string Title, string Category, DateTimeOffset? StartsAt, DateTimeOffset? DeadlineAt);
+public sealed record AiDigestItem(int Id, string Title, string Category, DateTimeOffset? StartsAt, DateTimeOffset? DeadlineAt,
+    DateOnly? StartsOn = null, DateOnly? DeadlineOn = null);
 public sealed record AiDigestChoice(int Id, string Style);
 public sealed record AiDigestPolish(IReadOnlyList<AiDigestChoice> Choices, AiUsage? Usage);
 
@@ -136,6 +138,7 @@ public sealed class AiFailureException(string code, bool retryable, TimeSpan? re
         "server" => "AI 服务暂不可用。",
         "interrupted" => "上次请求中断，用量可能未知。",
         "local" => "本地模型未能运行。请在模型设置中检查 GGUF 文件并测试本地模型。",
+        "local_timeout" => "本地模型筛选超时，已自动放宽或稍后重试。",
         "local_format" => "本地模型未返回有效的筛选结果。请检查模型配置。",
         _ => "分析未完成。"
     };

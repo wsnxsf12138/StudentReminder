@@ -1,7 +1,7 @@
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
+using StudentReminder.LocalDb.Common;
 
 namespace StudentReminder.WxLocal;
 
@@ -21,7 +21,7 @@ public static partial class WxPaths
     public static string? GetInstallPath()
     {
         using var key = Registry.CurrentUser.OpenSubKey(@"Software\Tencent\Weixin");
-        if (key?.GetValue("InstallPath") is string path && Directory.Exists(path)) return path;
+        if (key?.GetValue("InstallPath") is string path && SafePathGuard.IsSafeLocalDirectory(path)) return path;
         return null;
     }
 
@@ -32,11 +32,11 @@ public static partial class WxPaths
         if (value is not null)
         {
             var expanded = Environment.ExpandEnvironmentVariables(value);
-            if (Directory.Exists(expanded)) return expanded;
+            if (SafePathGuard.IsSafeLocalDirectory(expanded)) return expanded;
         }
         value = ReadRegistryValue(Registry.CurrentUser,
             @"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders", "Personal");
-        if (value is not null && Directory.Exists(value)) return value;
+        if (value is not null && SafePathGuard.IsSafeLocalDirectory(value)) return value;
         return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents");
     }
 
@@ -55,7 +55,7 @@ public static partial class WxPaths
     {
         var configDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Tencent", "xwechat", "config");
-        if (!Directory.Exists(configDir)) yield break;
+        if (!SafePathGuard.IsSafeLocalDirectory(configDir)) yield break;
         foreach (var ini in Directory.EnumerateFiles(configDir, "*.ini"))
         {
             string? raw = null;
@@ -68,7 +68,7 @@ public static partial class WxPaths
             }
             if (string.IsNullOrEmpty(raw)) continue;
             if (raw.TrimEnd('\\', '/') == "MyDocument:") yield return DocumentsDir();
-            else if (Directory.Exists(raw)) yield return raw;
+            else if (SafePathGuard.IsSafeLocalDirectory(raw)) yield return raw;
         }
     }
 
@@ -80,7 +80,7 @@ public static partial class WxPaths
             if (value is null) continue;
             value = Environment.ExpandEnvironmentVariables(value);
             if (value.TrimEnd('\\', '/') == "MyDocument:") yield return DocumentsDir();
-            else if (Directory.Exists(value)) yield return value;
+            else if (SafePathGuard.IsSafeLocalDirectory(value)) yield return value;
         }
     }
 
@@ -95,7 +95,7 @@ public static partial class WxPaths
             foreach (var baseName in new[] { "Users", "Documents", "WeChat", "Tencent", "ProgramData" })
             {
                 var path = Path.Combine(root, baseName);
-                if (Directory.Exists(path)) candidates.Add(path);
+                if (SafePathGuard.IsSafeLocalDirectory(path)) candidates.Add(path);
             }
             foreach (var candidate in candidates)
             {
@@ -103,8 +103,9 @@ public static partial class WxPaths
                 {
                     foreach (var entry in Directory.EnumerateDirectories(candidate))
                     {
+                        if (!SafePathGuard.IsSafeLocalDirectory(entry)) continue;
                         if (Path.GetFileName(entry) == DirName) { found.Add(candidate); continue; }
-                        if (Directory.Exists(Path.Combine(entry, DirName))) found.Add(entry);
+                        if (SafePathGuard.IsSafeLocalDirectory(Path.Combine(entry, DirName))) found.Add(entry);
                     }
                 }
                 catch (IOException) { }
@@ -114,7 +115,6 @@ public static partial class WxPaths
         return found.Distinct();
     }
 
-    /// <summary>Locate the xwechat_files directory itself, or null when not found.</summary>
     public static string? GetXwechatRoot()
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -124,23 +124,22 @@ public static partial class WxPaths
             .Concat(QuickScanDrives());
         foreach (var basePath in bases)
         {
+            if (!SafePathGuard.IsSafeLocalDirectory(basePath)) continue;
             if (!seen.Add(Path.GetFullPath(basePath))) continue;
-            if (string.Equals(Path.GetFileName(basePath.TrimEnd('\\', '/')), DirName, StringComparison.OrdinalIgnoreCase)
-                && Directory.Exists(basePath)) return basePath;
+            if (string.Equals(Path.GetFileName(basePath.TrimEnd('\\', '/')), DirName, StringComparison.OrdinalIgnoreCase))
+                return basePath;
             var candidate = Path.Combine(basePath, DirName);
-            if (Directory.Exists(candidate)) return candidate;
+            if (SafePathGuard.IsSafeLocalDirectory(candidate)) return candidate;
         }
         return null;
     }
 
-    /// <summary>Split the account directory name wxid_xxx_ab12 into its wxid part.</summary>
     public static string SplitWxid(string dirName)
     {
         var match = WxidPattern().Match(dirName);
         return match.Success ? match.Groups[1].Value : dirName;
     }
 
-    /// <summary>List every account directory under xwechat_files that has a db_storage folder.</summary>
     public static IReadOnlyList<WxAccount> ListAccountDirs()
     {
         var root = GetXwechatRoot();
@@ -148,14 +147,17 @@ public static partial class WxPaths
         var accounts = new List<(WxAccount Account, long Mtime)>();
         foreach (var full in Directory.EnumerateDirectories(root).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
         {
+            if (!SafePathGuard.IsSafeLocalDirectory(full)) continue;
             var name = Path.GetFileName(full);
             if (name.Equals("all_users", StringComparison.OrdinalIgnoreCase)) continue;
             var storage = Path.Combine(full, StorageName);
-            if (!Directory.Exists(storage)) continue;
+            if (!SafePathGuard.IsSafeLocalDirectory(storage)) continue;
             long mtime;
             try
             {
-                mtime = Directory.EnumerateFiles(storage, "*.db", SearchOption.AllDirectories)
+                mtime = SafePathGuard.EnumerateSafeFiles(storage, "*.db*")
+                    .Where(path => path.EndsWith(".db", StringComparison.OrdinalIgnoreCase) ||
+                                   path.EndsWith(".db-wal", StringComparison.OrdinalIgnoreCase))
                     .Select(path => { try { return File.GetLastWriteTimeUtc(path).Ticks; } catch (IOException) { return 0L; } })
                     .DefaultIfEmpty(0).Max();
             }
@@ -166,22 +168,20 @@ public static partial class WxPaths
         return accounts.OrderByDescending(item => item.Mtime).Select(item => item.Account).ToList();
     }
 
-    /// <summary>Accounts that have logged in on this machine (all_users\login\&lt;wxid&gt;\key_info.db).</summary>
     public static IReadOnlyList<string> ListLoggedInWxids()
     {
         var root = GetXwechatRoot();
         if (root is null) return [];
         var login = Path.Combine(root, "all_users", "login");
-        if (!Directory.Exists(login)) return [];
+        if (!SafePathGuard.IsSafeLocalDirectory(login)) return [];
         return Directory.EnumerateDirectories(login)
-            .Where(dir => File.Exists(Path.Combine(dir, "key_info.db")))
+            .Where(dir => SafePathGuard.IsSafeLocalDirectory(dir) && File.Exists(Path.Combine(dir, "key_info.db")))
             .Select(Path.GetFileName)
             .OfType<string>()
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToList();
     }
 
-    /// <summary>Find an account by wxid; without a wxid the most recently used account is returned.</summary>
     public static WxAccount? FindAccount(string? wxid = null)
     {
         var accounts = ListAccountDirs();

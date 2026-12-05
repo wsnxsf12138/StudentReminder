@@ -44,17 +44,26 @@ internal sealed class NapCatEvent(string account, string group, string friend)
             var content = text.ToString();
             if (string.IsNullOrWhiteSpace(content)) return null;
 
-            var senderName = row.TryGetProperty("sender", out var profile) ? Field(profile, "nickname") : null;
-            return new NormalizedMessage
+            var senderName = "";
+            if (row.TryGetProperty("sender", out var profile) && profile.ValueKind == JsonValueKind.Object)
+            {
+                var card = Field(profile, "card");
+                var nickname = Field(profile, "nickname");
+                senderName = !string.IsNullOrWhiteSpace(card) ? card.Trim()
+                    : !string.IsNullOrWhiteSpace(nickname) ? nickname.Trim()
+                    : "";
+            }
+            if (senderName.Length == 0) senderName = sender ?? "";
+            return MessageValidation.Normalize(new NormalizedMessage
             {
                 Source = "qq", Adapter = "napcat-onebot", AccountId = accountAlias,
                 ConversationId = conversation, ConversationType = kind!,
-                MessageId = id.ToString(CultureInfo.InvariantCulture), SenderId = sender!, SenderName = senderName ?? "",
+                MessageId = id.ToString(CultureInfo.InvariantCulture), SenderId = sender!, SenderName = senderName,
                 SentAt = DateTimeOffset.FromUnixTimeSeconds(seconds), ReceivedAt = receivedAt, Text = content
-            };
+            });
         }
         catch (JsonException) { return null; }
-        catch (ArgumentOutOfRangeException) { return null; }
+        catch (ArgumentException) { return null; }
     }
 
     private static string? Field(JsonElement row, string key) =>
